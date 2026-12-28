@@ -13,7 +13,7 @@ switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
 
 - `docker` or `podman`
 - `kubectl` configured for the cluster, and SSH access to `debian-k8s-worker-01` (Kubernetes only)
-- Certificate files in the project root (ignored by git):
+- Certificate files in `certs/` (ignored by git):
   - `bhenning.fullchain.pem`, `bhenning.privkey.pem`
   - `brianhenning.fullchain.pem`, `brianhenning.privkey.pem`
 
@@ -35,9 +35,6 @@ needed. To run Envoy instead, see [below](#switch-between-nginx-and-envoy).
 | Resources | 128Mi-256Mi memory, 100m-200m CPU |
 | Liveness probe | tcpSocket 443, 10s initial delay, 30s period |
 | Readiness probe | tcpSocket 443, 5s initial delay, 10s period |
-
-To deploy through the in-cluster registry instead, use `./deploy-with-local-registry.sh`. It uses
-`k8s/deployment.yaml`, which pins the pod to `debian-k8s-worker-02`.
 
 > **Do not add iptables NAT redirects (443 to 30443) when using `hostNetwork`.** They break direct
 > port binding.
@@ -67,12 +64,6 @@ kubectl delete deployment envoy-reverse-proxy
 kubectl delete configmap envoy-reverse-proxy-config
 kubectl delete secret envoy-reverse-proxy-tls
 ```
-
-### Older manifests
-
-`k8s/deploy.sh`, `k8s/cleanup.sh` and `k8s/kustomization.yaml` reference `k8s/service.yaml`, which is
-not in the repository, so they fail as written. `k8s/ingress.yaml` also expects the
-`nginx-reverse-proxy-service` that file would define.
 
 ## Switch between nginx and Envoy
 
@@ -196,11 +187,7 @@ Certificates are baked into the nginx image by `proxy-toggle.sh` and `run-docker
 Kubernetes secret by `proxy-toggle.sh` for Envoy. After renewing them, redeploy whichever proxies you
 use.
 
-`k8s/create-secrets.sh` writes private keys, base64-encoded but not encrypted, to
-`k8s/ssl-private-keys-secret.yaml`. The generated secret files are ignored by git; keep them that way.
-
 ## Related
 
 - [Proxmox proxy notes](PROXMOX-PROXY-BUG.md): why the Proxmox server block overrides headers and injects CSS
-- [Exposing port 443 on Talos](k8s/EXPOSE-PORT-443.md): options for the earlier NodePort setup
 - `~/ansible/debian-k8/playbooks/README-nginx-reverse-proxy.md`: Ansible deployment

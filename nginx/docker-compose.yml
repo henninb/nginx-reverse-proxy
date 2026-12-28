@@ -4,7 +4,7 @@ name: nginx-reverse-proxy
 services:
   nginx-reverse-proxy:
     build:
-      context: .. # project root, where the certificates are
+      context: .. # project root, so certs/ is available
       dockerfile: nginx/Dockerfile
       network: host # the default build network may have no internet access
     hostname: nginx-reverse-proxy

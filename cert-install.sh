@@ -11,6 +11,7 @@ rootca_subject="/C=US/ST=Texas/L=Denton/O=Brian LLC/OU=None/CN=Brian LLC rootCA"
 
 mkdir -p "$HOME/ssl"
 mkdir -p "$HOME/tmp"
+mkdir -p certs
 
 # stty -echo
 # printf "Cert Password: "
@@ -89,19 +90,19 @@ DNS.18 = finance.brianhenning.com
 EOF
 
 echo Generate an rsa key
-openssl genrsa -out "./$server_name.key" 4096
+openssl genrsa -out "certs/$server_name.key" 4096
 
 echo Generate a certificate signing request
-openssl req -new -sha256 -key "./$server_name.key" -subj "$server_subject" -out ${server_name}.csr
+openssl req -new -sha256 -key "certs/$server_name.key" -subj "$server_subject" -out "certs/${server_name}.csr"
 
 echo Generate the certificate using the intermediate.key
-openssl x509 -req -sha256 -days 365 -in ${server_name}.csr -CA "$HOME/ssl/rootCA.pem" -CAkey "$HOME/ssl/rootCA.key" -CAcreateserial -out "./${server_name}.crt" -extfile "$HOME/tmp/$servername.ext"
+openssl x509 -req -sha256 -days 365 -in "certs/${server_name}.csr" -CA "$HOME/ssl/rootCA.pem" -CAkey "$HOME/ssl/rootCA.key" -CAcreateserial -out "certs/${server_name}.crt" -extfile "$HOME/tmp/$servername.ext"
 
 echo Verify the certificate
-openssl verify -CAfile "$HOME/ssl/rootCA.pem" -verbose "./${server_name}.crt"
+openssl verify -CAfile "$HOME/ssl/rootCA.pem" -verbose "certs/${server_name}.crt"
 
-cp "$HOME/ssl/rootCA.pem" .
+cp "$HOME/ssl/rootCA.pem" certs/
 
-rm -rf *.csr
+rm -f "certs/${server_name}.csr"
 
 exit 0

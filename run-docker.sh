@@ -65,12 +65,12 @@ validate_certificates() {
   local validation_failed=0
 
   # Validate brianhenning certificate pair
-  if ! validate_cert_key_match "brianhenning.fullchain.pem" "brianhenning.privkey.pem" "brianhenning"; then
+  if ! validate_cert_key_match "certs/brianhenning.fullchain.pem" "certs/brianhenning.privkey.pem" "brianhenning"; then
     validation_failed=1
   fi
 
   # Validate bhenning certificate pair
-  if ! validate_cert_key_match "bhenning.fullchain.pem" "bhenning.privkey.pem" "bhenning"; then
+  if ! validate_cert_key_match "certs/bhenning.fullchain.pem" "certs/bhenning.privkey.pem" "bhenning"; then
     validation_failed=1
   fi
 

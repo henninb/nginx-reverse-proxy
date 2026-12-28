@@ -7,7 +7,7 @@ set -euo pipefail
 # Both proxies use hostNetwork and the same ports on the same node, so only one
 # is live at a time. The other one stays deployed with 0 replicas.
 #
-# Needs kubectl, the certificate files in the project root and, for nginx,
+# Needs kubectl, the certificate files in certs/ and, for nginx,
 # docker or podman plus SSH access to the node.
 #
 # "preview" runs Envoy next to the live proxy with every port shifted by +10000
@@ -22,7 +22,7 @@ ENVOY="envoy-reverse-proxy"
 PREVIEW="envoy-reverse-proxy-preview"
 CHECK="envoy-config-check"
 PREVIEW_OFFSET=10000
-CERTS=(bhenning.fullchain.pem bhenning.privkey.pem brianhenning.fullchain.pem brianhenning.privkey.pem)
+CERTS=(certs/{bhenning,brianhenning}.{fullchain,privkey}.pem)
 
 cd "$(dirname "$0")"
 

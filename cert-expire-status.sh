@@ -1,6 +1,8 @@
 #!/bin/sh
 
-openssl x509 -enddate -noout -in /home/henninb/projects/github.com/henninb/nginx-reverse-proxy/bhenning.fullchain.pem
-openssl x509 -enddate -noout -in /home/henninb/projects/github.com/henninb/nginx-reverse-proxy/brianhenning.fullchain.pem
+cd "$(dirname "$0")" || exit 1
+
+openssl x509 -enddate -noout -in certs/bhenning.fullchain.pem
+openssl x509 -enddate -noout -in certs/brianhenning.fullchain.pem
 
 exit 0

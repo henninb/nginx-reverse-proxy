@@ -1,4 +1,4 @@
-# Build from the project root, where the certificates are:
+# Build from the project root, so certs/ is available:
 #   docker build -f nginx/Dockerfile .
 
 # FROM nginx:1.27.3-alpine
@@ -13,11 +13,11 @@ COPY ./nginx/error-page.conf /etc/nginx/error-page.conf
 # COPY ./proxy.crt /etc/ssl/certs/
 # COPY ./proxy.key /etc/ssl/private/
 
-COPY --chmod=644 ./bhenning.fullchain.pem /etc/ssl/certs/
-COPY --chmod=644 ./brianhenning.fullchain.pem /etc/ssl/certs/
+COPY --chmod=644 ./certs/bhenning.fullchain.pem /etc/ssl/certs/
+COPY --chmod=644 ./certs/brianhenning.fullchain.pem /etc/ssl/certs/
 
-COPY --chmod=640 --chown=root:nginx ./bhenning.privkey.pem /etc/ssl/private/
-COPY --chmod=640 --chown=root:nginx ./brianhenning.privkey.pem /etc/ssl/private/
+COPY --chmod=640 --chown=root:nginx ./certs/bhenning.privkey.pem /etc/ssl/private/
+COPY --chmod=640 --chown=root:nginx ./certs/brianhenning.privkey.pem /etc/ssl/private/
 
 # RUN mkdir -p /usr/local/share/ca-certificates
 # COPY ./rootCA.pem /usr/local/share/ca-certificates/rootCA.pem

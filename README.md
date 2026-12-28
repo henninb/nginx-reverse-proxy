@@ -1,50 +1,155 @@
-# Nginx Reverse Proxy for Kubernetes
+# Nginx Reverse Proxy
 
-## Overview
-Nginx reverse proxy deployed to Kubernetes with `hostNetwork: true` for direct port 443 access.
+Nginx reverse proxy that terminates TLS for `*.bhenning.com` and `*.brianhenning.com` and routes
+traffic to internal services. It runs on Kubernetes with `hostNetwork: true`, binding directly to
+port 443 on the node. A Docker deployment is also available.
 
-## Quick Start
+- TLS termination, with the certificate selected by SNI
+- HTTP reverse proxying, plus TCP stream proxying
+- `nginx.conf` mounted as a ConfigMap on Kubernetes, so config changes need no image rebuild
 
-### Deploy to Kubernetes
+## Prerequisites
+
+- `docker` or `podman`
+- `kubectl` configured for the cluster, and SSH access to the nodes (Kubernetes only)
+- Certificate files in the project root (ignored by git):
+  - `bhenning.fullchain.pem`, `bhenning.privkey.pem`
+  - `brianhenning.fullchain.pem`, `brianhenning.privkey.pem`
+
+## Deploy to Kubernetes
+
 ```bash
-kubectl apply -f k8s/deployment.yaml
+./run-k8.sh
 ```
 
-### Verify
+This builds the image with the certificates baked in, imports it into the cluster nodes over SSH,
+applies `nginx.conf` as the `nginx-config` ConfigMap, and rolls out the deployment. No registry is
+needed.
+
+| Setting | Value |
+|---|---|
+| Node | `debian-k8s-worker-01` |
+| Replicas | 1, `Recreate` strategy |
+| Resources | 128Mi-256Mi memory, 100m-200m CPU |
+| Liveness probe | tcpSocket 443, 10s initial delay, 30s period |
+| Readiness probe | tcpSocket 443, 5s initial delay, 10s period |
+
+To deploy through the in-cluster registry instead, use `./deploy-with-local-registry.sh`. It uses
+`k8s/deployment.yaml`, which pins the pod to `debian-k8s-worker-02`.
+
+> **Do not add iptables NAT redirects (443 to 30443) when using `hostNetwork`.** They break direct
+> port binding.
+
+### Verify and troubleshoot
+
 ```bash
-kubectl get pods -l app=nginx-reverse-proxy
+kubectl get pods -l app=nginx-reverse-proxy -o wide
+kubectl logs -l app=nginx-reverse-proxy -f
+kubectl exec -it deployment/nginx-reverse-proxy -- nginx -t
+kubectl exec -it deployment/nginx-reverse-proxy -- /bin/sh
 curl -k https://192.168.10.12:443
 ```
 
-## Configuration
+The catch-all server returns 404, so a 404 when requesting the bare IP means nginx is up.
 
-### Network Mode
-- **hostNetwork: true** - Binds directly to host ports
-- **Ports**: 443 (HTTPS)
-- **Pinned to**: debian-k8s-worker-01
+### Remove
 
-### DNS Resolution
-- **Resolver**: `8.8.8.8 8.8.4.4` for external hostname resolution
-- **Variables**: Uses `set $vercel_backend` for dynamic proxy_pass
+```bash
+kubectl delete deployment,service nginx-reverse-proxy
+kubectl delete configmap nginx-config
+```
 
-### Health Checks
-- **Type**: tcpSocket on port 443
-- **Liveness**: 30s initial delay, 10s period
-- **Readiness**: 5s initial delay, 5s period
+### Older manifests
 
-## Files
+`k8s/deploy.sh`, `k8s/cleanup.sh` and `k8s/kustomization.yaml` reference `k8s/service.yaml`, which is
+not in the repository, so they fail as written. `k8s/ingress.yaml` also expects the
+`nginx-reverse-proxy-service` that file would define.
 
-- `nginx.conf` - Main nginx configuration
-- `k8s/deployment.yaml` - Kubernetes deployment with ConfigMap
+## Deploy with Docker
 
-## Access
+```bash
+# Validate the certificates, then build and run on the remote Docker host (192.168.10.10)
+./run-docker.sh
 
-- **HTTPS**: `https://192.168.10.12:443`
+# Or run locally
+docker compose up -d --build
+```
 
-## Important Notes
+Both publish port 443 only, not the stream ports. The `calendar` and `ecobee` upstreams use
+cluster-internal hostnames, which nginx must resolve at startup, so remove them from `nginx.conf`
+when running outside Kubernetes.
 
-⚠️ **Do NOT add iptables NAT redirects** (443→30443) when using hostNetwork - it breaks direct port binding.
+```bash
+ssh debian-dockerserver 'docker logs nginx-reverse-proxy'
+ssh debian-dockerserver 'docker exec nginx-reverse-proxy nginx -t'
+ssh debian-dockerserver 'docker exec nginx-reverse-proxy nginx -s reload'
+```
+
+## Services
+
+Each name is served under both `bhenning.com` and `brianhenning.com`.
+
+| Name | Backend |
+|---|---|
+| `bookkeeper` | `vercel.bhenning.com` |
+| `calendar` | `calendar-app.default.svc.cluster.local:8000` |
+| `ddwrt` | `192.168.10.2:443` |
+| `ecobee` | `ecobee-manager.default.svc.cluster.local:8080` |
+| `finance` | `192.168.10.10:8443` |
+| `forgejo` | `192.168.10.10:80` |
+| `frigate` | `192.168.7.175:8971` |
+| `hdhomerun` | `192.168.10.60:80` |
+| `immich` | `192.168.10.10:2283` |
+| `influxdb` | `192.168.10.10:8086` |
+| `jellyfin` | `192.168.7.175:8096` |
+| `keylight` | `192.168.4.23:9123` |
+| `netlify` | `nextjs-website-alpha-weld.vercel.app`, with finance API routes |
+| `pfsense` | `192.168.10.1:8006` |
+| `proxmox` | `192.168.10.5:8006` |
+| `switch0` | `192.168.10.30:80` |
+| `switch1` | `192.168.10.31:80` |
+| `vercel` | `nextjs-website-alpha-weld.vercel.app`, with finance API routes |
+
+### TCP streams
+
+| Port | Service | Backend |
+|---|---|---|
+| 554 | Office camera | `192.168.7.247:554` |
+| 555 | East camera | `192.168.7.219:554` |
+| 556 | West camera | `192.168.7.224:554` |
+| 557 | Front door camera | `192.168.4.29:19443` |
+| 2222 | Forgejo SSH | `192.168.10.10:2222` |
+| 5004 (TLS) | HDHomeRun stream | `192.168.10.60:5004` |
+| 5432 | PostgreSQL | `192.168.10.10:5432` |
+| 9100 | Printer | `192.168.4.22:9100` |
+
+### DNS resolution
+
+External backends use a variable in `proxy_pass` so nginx re-resolves them at runtime. The `vercel`
+and `netlify` servers use the local resolver (`192.168.10.1`). `bookkeeper` must use `1.1.1.1`,
+because local DNS resolves `vercel.bhenning.com` back to this proxy.
+
+### External sites
+
+- `bh-site5.netlify.app`
+- `nextjs-website.pages.dev`
+- `nextjs-website-alpha-weld.vercel.app`
+
+## Certificates
+
+```bash
+./cert-expire-status.sh                        # Expiry of both certificates
+sh scripts/check-cert-expiry.sh <path> [...]   # Expiry and certificate/key match
+```
+
+Certificates are baked into the image by `run-k8.sh` and `run-docker.sh`, so redeploy after renewing
+them.
+
+`k8s/create-secrets.sh` writes private keys, base64-encoded but not encrypted, to
+`k8s/ssl-private-keys-secret.yaml`. The generated secret files are ignored by git; keep them that way.
 
 ## Related
 
-See `~/ansible/debian-k8/playbooks/README-nginx-reverse-proxy.md` for Ansible deployment details.
+- [Proxmox proxy notes](PROXMOX-PROXY-BUG.md): why the Proxmox server block overrides headers and injects CSS
+- [Exposing port 443 on Talos](k8s/EXPOSE-PORT-443.md): options for the earlier NodePort setup
+- `~/ansible/debian-k8/playbooks/README-nginx-reverse-proxy.md`: Ansible deployment

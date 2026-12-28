@@ -40,7 +40,7 @@ usage() {
   cat <<EOF
 Usage: $0 <command>
 
-  status            Show which proxy is live
+  status            Show which proxy is live and whether each domain responds
   nginx             Deploy the current nginx config and make nginx live
   envoy             Deploy the current Envoy config and make Envoy live
   traefik           Deploy the current Traefik config and make Traefik live
@@ -544,6 +544,64 @@ EOF
 
 # --- commands ----------------------------------------------------------------
 
+# Every hostname the proxies serve.
+all_hosts() {
+  grep 'domains:' envoy/envoy.yaml | grep -oE '[a-z0-9]+\.(bhenning|brianhenning)\.com'
+}
+
+# Requests / from every host and writes each status code to <dir>/<host>.<name>,
+# or 000 if there was no answer.
+# probe_hosts <dir> <node ip> <name>=<port>...
+probe_hosts() {
+  local dir=$1 ip=$2 host target
+  shift 2
+  for host in $(all_hosts); do
+    for target in "$@"; do
+      curl -sk -m 10 -o /dev/null -w '%{http_code}' \
+        --connect-to "::$ip:${target#*=}" "https://$host/" > "$dir/$host.${target%=*}" &
+      # At most 16 requests at a time
+      while (( $(jobs -rp | wc -l) >= 16 )); do wait -n || true; done
+    done
+  done
+  wait
+}
+
+# Sets the color variables, which stay empty when the output is not a terminal.
+set_colors() {
+  red="" yellow="" green="" reset=""
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    red=$'\e[1;31m' yellow=$'\e[33m' green=$'\e[32m' reset=$'\e[0m'
+  fi
+}
+
+# Shows whether each service responds through the live proxy.
+show_domains() {
+  local tmp ip service domain code text color up=0 down=0
+  local red yellow green reset
+  set_colors
+  ip=$(node_ip)
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  probe_hosts "$tmp" "$ip" live=443
+  printf '\n%-14s %-18s %s\n' SERVICE bhenning.com brianhenning.com
+  for service in $(all_hosts | cut -d. -f1 | sort -u); do
+    printf '%-14s' "$service"
+    for domain in bhenning brianhenning; do
+      code=$(<"$tmp/$service.$domain.com.live")
+      case "$code" in
+        000)     color=$red    text="no answer" down=$((down + 1)) ;;
+        50[234]) color=$yellow text="down ($code)" down=$((down + 1)) ;;
+        *)       color=$green  text="up ($code)" up=$((up + 1)) ;;
+      esac
+      # Pad before coloring, so the columns stay aligned
+      printf ' %s%-18s%s' "$color" "$text" "$reset"
+    done
+    printf '\n'
+  done
+  printf '\n%d up, %d down\n' "$up" "$down"
+}
+
 cmd_status() {
   local live preview apps
   live=$(live_proxies)
@@ -556,6 +614,7 @@ cmd_status() {
   if [[ -n "$preview" ]]; then echo "Preview: $preview, https on $(node_ip):$((443 + PREVIEW_OFFSET))"; fi
   apps=$(printf ',%s-reverse-proxy' "${PROXIES[@]}")$(printf ',%s-reverse-proxy-preview' "${PREVIEWABLE[@]}")
   k get pods -o wide -l "app in (${apps#,})"
+  if [[ -n "$live" ]]; then show_domains; fi
 }
 
 # cmd_preview <proxy, not nginx>
@@ -610,22 +669,11 @@ cmd_compare() {
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064
   trap "rm -rf '$tmp'" EXIT
-  probe() { curl -sk -m 10 -o /dev/null -w '%{http_code}' --connect-to "::$ip:$2" "https://$1/" || true; }
-  local hosts
-  hosts=$(grep -oE '[a-z0-9]+\.(bhenning|brianhenning)\.com' <(grep 'domains:' envoy/envoy.yaml))
-  for host in $hosts; do
-    probe "$host" 443 > "$tmp/$host.live" &
-    probe "$host" $((443 + PREVIEW_OFFSET)) > "$tmp/$host.preview" &
-    # At most 16 requests at a time
-    while (( $(jobs -rp | wc -l) >= 16 )); do wait -n || true; done
-  done
-  wait
-  local red="" yellow="" green="" reset="" color note same=0 down=0 differ=0
-  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-    red=$'\e[1;31m' yellow=$'\e[33m' green=$'\e[32m' reset=$'\e[0m'
-  fi
+  probe_hosts "$tmp" "$ip" live=443 "preview=$((443 + PREVIEW_OFFSET))"
+  local red yellow green reset color note same=0 down=0 differ=0
+  set_colors
   printf '%-32s %-6s %s\n' HOST LIVE PREVIEW
-  for host in $hosts; do
+  for host in $(all_hosts); do
     live=$(<"$tmp/$host.live"); preview=$(<"$tmp/$host.preview")
     color="" note=""
     case "$live $preview" in

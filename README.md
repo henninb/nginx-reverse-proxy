@@ -75,7 +75,7 @@ is live at a time.
 The others stay deployed with 0 replicas.
 
 ```bash
-./proxy-toggle.sh status            # Which proxy is live
+./proxy-toggle.sh status            # Which proxy is live, and whether each domain responds
 ./proxy-toggle.sh nginx             # Deploy the current nginx config and make it live
 ./proxy-toggle.sh envoy             # Deploy the current Envoy config and make it live
 ./proxy-toggle.sh traefik           # Deploy the current Traefik config and make it live

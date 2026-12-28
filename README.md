@@ -2,8 +2,7 @@
 
 Nginx reverse proxy that terminates TLS for `*.bhenning.com` and `*.brianhenning.com` and routes
 traffic to internal services. It runs on Kubernetes with `hostNetwork: true`, binding directly to
-port 443 on the node. A Docker deployment is also available. On Kubernetes, the live proxy can be
-switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
+port 443 on the node. The live proxy can be switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
 
 - TLS termination, with the certificate selected by SNI
 - HTTP reverse proxying, plus TCP stream proxying
@@ -106,26 +105,6 @@ Envoy differs from nginx in these ways:
 | Certificates of public backends | Not verified | Verified |
 | DNS unavailable at startup | Does not start | Starts; affected services return 503 |
 
-## Deploy with Docker
-
-```bash
-# Validate the certificates, then build and run on the remote Docker host (192.168.10.10)
-./run-docker.sh
-
-# Or run locally
-docker compose -f nginx/docker-compose.yml up -d --build
-```
-
-Both publish port 443 only, not the stream ports. The `calendar` and `ecobee` upstreams use
-cluster-internal hostnames, which nginx must resolve at startup, so remove them from `nginx/nginx.conf`
-when running outside Kubernetes.
-
-```bash
-ssh debian-dockerserver 'docker logs nginx-reverse-proxy'
-ssh debian-dockerserver 'docker exec nginx-reverse-proxy nginx -t'
-ssh debian-dockerserver 'docker exec nginx-reverse-proxy nginx -s reload'
-```
-
 ## Services
 
 Each name is served under both `bhenning.com` and `brianhenning.com`.
@@ -183,8 +162,8 @@ because local DNS resolves `vercel.bhenning.com` back to this proxy.
 ./scripts/check-cert-expiry.sh                 # Expiry and certificate/key match for certs/
 ```
 
-Certificates are baked into the nginx image by `proxy-toggle.sh` and `run-docker.sh`, and stored in a
-Kubernetes secret by `proxy-toggle.sh` for Envoy. After renewing them, redeploy whichever proxies you
+Certificates are baked into the nginx image by `proxy-toggle.sh`, and stored in a Kubernetes
+secret for Envoy. After renewing them, redeploy whichever proxies you
 use.
 
 ## Related

@@ -59,7 +59,7 @@ You are a professional nginx developer with deep expertise in writing clean, sec
 - Store TLS certificates and keys in `/etc/ssl/certs/` and `/etc/ssl/private/` respectively inside the container
 - Mount certificate files as Docker/Podman volumes — never bake certificates into the image
 - Pin the nginx base image version in `nginx/Dockerfile`; never use `latest`
-- Keep `nginx/docker-compose.yml` and the nginx Deployment in `proxy-toggle.sh` in sync — changes to port mappings or volume mounts must be reflected in both
+- Keep ports and volumes in the nginx Deployment in `proxy-toggle.sh` in sync with `nginx/nginx.conf`
 
 ## How to Respond
 

@@ -7,12 +7,12 @@ switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
 
 - TLS termination, with the certificate selected by SNI
 - HTTP reverse proxying, plus TCP stream proxying
-- `nginx.conf` mounted as a ConfigMap on Kubernetes, so config changes need no image rebuild
+- One script, `proxy-toggle.sh`, to deploy and switch proxies on Kubernetes
 
 ## Prerequisites
 
 - `docker` or `podman`
-- `kubectl` configured for the cluster, and SSH access to the nodes (Kubernetes only)
+- `kubectl` configured for the cluster, and SSH access to `debian-k8s-worker-01` (Kubernetes only)
 - Certificate files in the project root (ignored by git):
   - `bhenning.fullchain.pem`, `bhenning.privkey.pem`
   - `brianhenning.fullchain.pem`, `brianhenning.privkey.pem`
@@ -20,12 +20,13 @@ switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
 ## Deploy to Kubernetes
 
 ```bash
-./run-k8.sh
+./proxy-toggle.sh nginx
 ```
 
-This builds the image with the certificates baked in, imports it into the cluster nodes over SSH,
-applies `nginx.conf` as the `nginx-config` ConfigMap, and rolls out the deployment. No registry is
-needed.
+This deploys the nginx config in this repository and makes nginx live. It builds the image with the
+config and certificates baked in, copies it to the node over SSH, and checks the config there before
+touching live traffic. If nothing changed since the last build, the build is skipped. No registry is
+needed. To run Envoy instead, see [below](#switch-between-nginx-and-envoy).
 
 | Setting | Value |
 |---|---|
@@ -58,7 +59,7 @@ block when no `default_server` is set.
 
 ```bash
 kubectl delete deployment,service nginx-reverse-proxy
-kubectl delete configmap nginx-config
+kubectl delete configmap nginx-config --ignore-not-found   # From older deployments
 
 # Envoy, if deployed
 ./proxy-toggle.sh preview-stop
@@ -84,18 +85,19 @@ deployed with 0 replicas.
 ./proxy-toggle.sh preview        # Run Envoy beside the live proxy, on ports +10000 (443 -> 10443)
 ./proxy-toggle.sh compare        # Compare status codes from the live proxy and the preview
 ./proxy-toggle.sh preview-stop   # Remove the preview
-./proxy-toggle.sh envoy          # Make Envoy live
-./proxy-toggle.sh nginx          # Make nginx live
+./proxy-toggle.sh envoy          # Deploy the current Envoy config and make it live
+./proxy-toggle.sh nginx          # Deploy the current nginx config and make it live
 ```
 
-Switching interrupts traffic for a few seconds and drops open connections. The Envoy config is
-validated on the node first, and nginx is restored automatically if Envoy does not start.
+Switching interrupts traffic for a few seconds and drops open connections. The new
+config is checked on the node first, and the previous proxy is restored automatically if the new one does
+not start. A successful switch also removes the preview; a failed one leaves it running.
 
 - **Config:** `envoy/envoy.yaml`. Keep the `# listen` comment on listening ports; the preview uses it.
-  Changes to services must be made in both `nginx.conf` and `envoy/envoy.yaml`.
-- **Apply Envoy config or certificate changes:** run `./proxy-toggle.sh envoy` again.
-- **Apply nginx changes:** run `./run-k8.sh`. If Envoy is live, nginx is updated but stays stopped.
-- **Error page:** shown for errors the proxy generates itself. The HTML is in both `nginx.conf`
+  Changes to services must be made in both `nginx/nginx.conf` and `envoy/envoy.yaml`.
+- **Apply config or certificate changes:** run `./proxy-toggle.sh nginx` or `./proxy-toggle.sh envoy`
+  again. Both always deploy what is in this repository, committed or not.
+- **Error page:** shown for errors the proxy generates itself. The HTML is in both `nginx/nginx.conf`
   (`$error_page_html`) and `envoy/envoy.yaml` (`local_reply_config`, where a literal `%` is `%%`).
   New nginx server blocks need `include /etc/nginx/error-page.conf;`.
 - **Upgrade Envoy:** change `ENVOY_IMAGE` in `proxy-toggle.sh`.
@@ -120,11 +122,11 @@ Envoy differs from nginx in these ways:
 ./run-docker.sh
 
 # Or run locally
-docker compose up -d --build
+docker compose -f nginx/docker-compose.yml up -d --build
 ```
 
 Both publish port 443 only, not the stream ports. The `calendar` and `ecobee` upstreams use
-cluster-internal hostnames, which nginx must resolve at startup, so remove them from `nginx.conf`
+cluster-internal hostnames, which nginx must resolve at startup, so remove them from `nginx/nginx.conf`
 when running outside Kubernetes.
 
 ```bash
@@ -190,7 +192,7 @@ because local DNS resolves `vercel.bhenning.com` back to this proxy.
 sh scripts/check-cert-expiry.sh <path> [...]   # Expiry and certificate/key match
 ```
 
-Certificates are baked into the nginx image by `run-k8.sh` and `run-docker.sh`, and stored in a
+Certificates are baked into the nginx image by `proxy-toggle.sh` and `run-docker.sh`, and stored in a
 Kubernetes secret by `proxy-toggle.sh` for Envoy. After renewing them, redeploy whichever proxies you
 use.
 

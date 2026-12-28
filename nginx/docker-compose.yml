@@ -1,0 +1,19 @@
+# Run from the project root: docker compose -f nginx/docker-compose.yml up -d --build
+name: nginx-reverse-proxy
+
+services:
+  nginx-reverse-proxy:
+    build:
+      context: .. # project root, where the certificates are
+      dockerfile: nginx/Dockerfile
+      network: host # the default build network may have no internet access
+    hostname: nginx-reverse-proxy
+    image: nginx-reverse-proxy
+    container_name: nginx-reverse-proxy
+    restart: always
+    # extra_hosts:
+      # - "pihole.proxy:127.0.0.1"
+    ports:
+      - "443:443"
+    expose:
+      - "443"

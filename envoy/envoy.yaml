@@ -1,4 +1,4 @@
-# Envoy equivalent of nginx.conf. Deployed by ./proxy-toggle.sh.
+# Envoy equivalent of nginx/nginx.conf. Deployed by ./proxy-toggle.sh.
 #
 # Lines ending in "# listen" are shifted by +10000 when running as a preview,
 # so keep that marker on every listening port.

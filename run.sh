@@ -12,7 +12,7 @@ cat << EOF > "$HOME/tmp/nginx-full.conf"
 events {}
 
 http {
-$(cat nginx.conf)
+$(cat nginx/nginx.conf)
 }
 EOF
 
@@ -29,8 +29,8 @@ else
   if [ "$platform" = "podman" ]; then
     podman stop nginx-reverse-proxy
     podman rm -f nginx-reverse-proxy
-    podman-compose build
-    podman-compose up -d
+    podman-compose -f nginx/docker-compose.yml build
+    podman-compose -f nginx/docker-compose.yml up -d
   elif [ "$platform" = "docker" ]; then
     # sudo systemctl stop nginx
     docker stop nginx-reverse-proxy
@@ -41,10 +41,10 @@ else
     echo docker logs nginx-reverse-proxy
 
     if command -v docker-compose; then
-      docker compose build
-      docker compose up -d
+      docker compose -f nginx/docker-compose.yml build
+      docker compose -f nginx/docker-compose.yml up -d
     else
-      docker build -t nginx-reverse-proxy .
+      docker build -f nginx/Dockerfile -t nginx-reverse-proxy .
       docker run --name=nginx-reverse-proxy -h nginx-reverse-proxy -h nginx-reverse-proxy --restart always -p 443:443 -d nginx-reverse-proxy
     fi
   fi

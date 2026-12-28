@@ -1,3 +1,6 @@
+# Build from the project root, where the certificates are:
+#   docker build -f nginx/Dockerfile .
+
 # FROM nginx:1.27.3-alpine
 # FROM nginx:1.28.3-alpine
 FROM nginx:1.31.11-alpine
@@ -5,8 +8,8 @@ FROM nginx:1.31.11-alpine
 RUN rm /etc/nginx/nginx.conf
 
 # COPY ./nginx.conf /etc/nginx/conf.d/default.conf
-COPY ./nginx.conf /etc/nginx/nginx.conf
-COPY ./error-page.conf /etc/nginx/error-page.conf
+COPY ./nginx/nginx.conf /etc/nginx/nginx.conf
+COPY ./nginx/error-page.conf /etc/nginx/error-page.conf
 # COPY ./proxy.crt /etc/ssl/certs/
 # COPY ./proxy.key /etc/ssl/private/
 

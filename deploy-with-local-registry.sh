@@ -43,7 +43,7 @@ fi
 
 # Build image locally with podman
 echo "Building image with Podman..."
-podman build -t ${IMAGE_NAME}:${IMAGE_TAG} .
+podman build -f nginx/Dockerfile -t ${IMAGE_NAME}:${IMAGE_TAG} .
 
 # Tag for local registry
 echo "Tagging image for registry..."
@@ -55,7 +55,7 @@ podman push --tls-verify=false ${FULL_IMAGE}
 
 # Create ConfigMap and Secrets
 echo "Creating ConfigMap from nginx.conf..."
-kubectl create configmap nginx-config --from-file=nginx.conf --dry-run=client -o yaml | kubectl apply -f -
+kubectl create configmap nginx-config --from-file=nginx.conf=nginx/nginx.conf --dry-run=client -o yaml | kubectl apply -f -
 
 echo "Creating SSL certificate secrets..."
 ./k8s/create-secrets.sh

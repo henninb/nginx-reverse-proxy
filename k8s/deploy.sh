@@ -10,7 +10,7 @@ echo "Deploying nginx-reverse-proxy to Kubernetes"
 echo "========================================="
 
 # Check if we're in the correct directory
-if [[ ! -f "nginx.conf" ]] || [[ ! -f "Dockerfile" ]]; then
+if [[ ! -f "nginx/nginx.conf" ]] || [[ ! -f "nginx/Dockerfile" ]]; then
     echo "Error: Please run this script from the nginx-reverse-proxy root directory"
     exit 1
 fi
@@ -32,7 +32,7 @@ fi
 mkdir -p k8s
 
 echo "Building Docker image..."
-docker build -t nginx-reverse-proxy:latest .
+docker build -f nginx/Dockerfile -t nginx-reverse-proxy:latest .
 
 # Tag for your registry if needed (uncomment and modify as needed)
 # echo "Tagging image for registry..."

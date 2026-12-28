@@ -2,7 +2,8 @@
 
 Nginx reverse proxy that terminates TLS for `*.bhenning.com` and `*.brianhenning.com` and routes
 traffic to internal services. It runs on Kubernetes with `hostNetwork: true`, binding directly to
-port 443 on the node. A Docker deployment is also available.
+port 443 on the node. A Docker deployment is also available. On Kubernetes, the live proxy can be
+switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
 
 - TLS termination, with the certificate selected by SNI
 - HTTP reverse proxying, plus TCP stream proxying
@@ -50,13 +51,20 @@ kubectl exec -it deployment/nginx-reverse-proxy -- /bin/sh
 curl -k https://192.168.10.12:443
 ```
 
-The catch-all server returns 404, so a 404 when requesting the bare IP means nginx is up.
+Requests for the bare IP or an unknown hostname go to pfSense, because nginx uses the first server
+block when no `default_server` is set.
 
 ### Remove
 
 ```bash
 kubectl delete deployment,service nginx-reverse-proxy
 kubectl delete configmap nginx-config
+
+# Envoy, if deployed
+./proxy-toggle.sh preview-stop
+kubectl delete deployment envoy-reverse-proxy
+kubectl delete configmap envoy-reverse-proxy-config
+kubectl delete secret envoy-reverse-proxy-tls
 ```
 
 ### Older manifests
@@ -64,6 +72,43 @@ kubectl delete configmap nginx-config
 `k8s/deploy.sh`, `k8s/cleanup.sh` and `k8s/kustomization.yaml` reference `k8s/service.yaml`, which is
 not in the repository, so they fail as written. `k8s/ingress.yaml` also expects the
 `nginx-reverse-proxy-service` that file would define.
+
+## Switch between nginx and Envoy
+
+Envoy v1.40.2 is set up as a replacement for nginx, with the same hostnames, routes and TCP streams.
+Both need the same ports on `debian-k8s-worker-01`, so only one is live at a time. The other stays
+deployed with 0 replicas.
+
+```bash
+./proxy-toggle.sh status         # Which proxy is live
+./proxy-toggle.sh preview        # Run Envoy beside the live proxy, on ports +10000 (443 -> 10443)
+./proxy-toggle.sh compare        # Compare status codes from the live proxy and the preview
+./proxy-toggle.sh preview-stop   # Remove the preview
+./proxy-toggle.sh envoy          # Make Envoy live
+./proxy-toggle.sh nginx          # Make nginx live
+```
+
+Switching interrupts traffic for a few seconds and drops open connections. The Envoy config is
+validated on the node first, and nginx is restored automatically if Envoy does not start.
+
+- **Config:** `envoy/envoy.yaml`. Keep the `# listen` comment on listening ports; the preview uses it.
+  Changes to services must be made in both `nginx.conf` and `envoy/envoy.yaml`.
+- **Apply Envoy config or certificate changes:** run `./proxy-toggle.sh envoy` again.
+- **Apply nginx changes:** run `./run-k8.sh`. If Envoy is live, nginx is updated but stays stopped.
+- **Upgrade Envoy:** change `ENVOY_IMAGE` in `proxy-toggle.sh`.
+- **Logs:** `kubectl logs -l app=envoy-reverse-proxy -f`
+- **Admin interface:** `kubectl port-forward deployment/envoy-reverse-proxy 9901`, then open
+  `http://localhost:9901`. It listens only on the node's loopback address.
+
+Envoy differs from nginx in these ways:
+
+| Behavior | nginx | Envoy |
+|---|---|---|
+| Unknown hostname or bare IP | pfSense | 404 |
+| Backend unreachable | 502 | 503 |
+| Request body limit | 1 MB, except Immich (50 GB) | None |
+| Certificates of public backends | Not verified | Verified |
+| DNS unavailable at startup | Does not start | Starts; affected services return 503 |
 
 ## Deploy with Docker
 
@@ -142,8 +187,9 @@ because local DNS resolves `vercel.bhenning.com` back to this proxy.
 sh scripts/check-cert-expiry.sh <path> [...]   # Expiry and certificate/key match
 ```
 
-Certificates are baked into the image by `run-k8.sh` and `run-docker.sh`, so redeploy after renewing
-them.
+Certificates are baked into the nginx image by `run-k8.sh` and `run-docker.sh`, and stored in a
+Kubernetes secret by `proxy-toggle.sh` for Envoy. After renewing them, redeploy whichever proxies you
+use.
 
 `k8s/create-secrets.sh` writes private keys, base64-encoded but not encrypted, to
 `k8s/ssl-private-keys-secret.yaml`. The generated secret files are ignored by git; keep them that way.

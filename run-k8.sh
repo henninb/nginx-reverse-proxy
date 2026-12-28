@@ -74,6 +74,20 @@ kubectl create configmap nginx-config \
     --namespace "$NAMESPACE" \
     --dry-run=client -o yaml | kubectl apply -f -
 
+# --- keep Envoy live if it currently is ---------------------------------------
+# See proxy-toggle.sh. Both proxies need the same host ports, so nginx is only
+# updated, not started, while Envoy is live.
+
+REPLICAS=1
+SERVICE_APP="$APP_NAME"
+ENVOY_REPLICAS=$(kubectl get deployment envoy-reverse-proxy -n "$NAMESPACE" \
+    --ignore-not-found -o jsonpath='{.spec.replicas}') || die "Cannot check whether Envoy is live"
+if [[ "${ENVOY_REPLICAS:-0}" -gt 0 ]]; then
+    info "Envoy is live: updating nginx but leaving it stopped. Switch with ./proxy-toggle.sh nginx"
+    REPLICAS=0
+    SERVICE_APP="envoy-reverse-proxy"
+fi
+
 # --- apply manifests ---------------------------------------------------------
 
 info "Applying Kubernetes manifests to namespace: $NAMESPACE"
@@ -94,7 +108,7 @@ metadata:
   labels:
     app: $APP_NAME
 spec:
-  replicas: 1
+  replicas: $REPLICAS
   selector:
     matchLabels:
       app: $APP_NAME
@@ -169,7 +183,7 @@ metadata:
     app: $APP_NAME
 spec:
   selector:
-    app: $APP_NAME
+    app: $SERVICE_APP
   ports:
     - name: https
       port: 443

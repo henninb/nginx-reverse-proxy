@@ -1,0 +1,828 @@
+# Envoy equivalent of nginx.conf. Deployed by ./proxy-toggle.sh.
+#
+# Lines ending in "# listen" are shifted by +10000 when running as a preview,
+# so keep that marker on every listening port.
+#
+# YAML anchors (&name / *name) are used for blocks shared between entries.
+
+admin:
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 9901 # listen
+
+overload_manager:
+  resource_monitors:
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+      max_active_downstream_connections: 4096
+
+# The Vercel API route regex compiles to slightly more than the default limit of 100
+layered_runtime:
+  layers:
+  - name: static
+    static_layer:
+      re2.max_program_size.error_level: 200
+
+static_resources:
+  listeners:
+  - name: https
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 443 # listen
+    listener_filters:
+    - name: envoy.filters.listener.tls_inspector
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    filter_chains:
+    # Proxmox and switch0 are HTTP/1.1 only (nginx: http2 off)
+    - name: bhenning-http1
+      filter_chain_match:
+        server_names: [proxmox.bhenning.com, switch0.bhenning.com]
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [http/1.1]
+            tls_params: &tls_params
+              tls_minimum_protocol_version: TLSv1_2
+              tls_maximum_protocol_version: TLSv1_3
+            tls_certificates: &bhenning_cert
+            - certificate_chain: {filename: /etc/envoy/certs/bhenning.fullchain.pem}
+              private_key: {filename: /etc/envoy/certs/bhenning.privkey.pem}
+      filters: &http_filters
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: https
+          codec_type: AUTO
+          # Append the client to X-Forwarded-For and set X-Forwarded-Proto
+          use_remote_address: true
+          internal_address_config:
+            cidr_ranges:
+            - {address_prefix: 127.0.0.1, prefix_len: 32}
+          generate_request_id: false
+          strip_any_host_port: true
+          # Resolve ../ and encoded characters before matching routes
+          normalize_path: true
+          common_http_protocol_options:
+            idle_timeout: 65s
+          request_headers_timeout: 60s
+          # Same 60s default as nginx proxy_read_timeout; overridden per route
+          stream_idle_timeout: 60s
+          http2_protocol_options:
+            max_concurrent_streams: 128
+            initial_stream_window_size: 1048576
+            initial_connection_window_size: 16777216
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                text_format_source:
+                  inline_string: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT% - - [%START_TIME(%d/%b/%Y:%H:%M:%S %z)%] \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" %RESPONSE_CODE% %BYTES_SENT% \"%REQ(REFERER)%\" \"%REQ(USER-AGENT)%\" px_block=\"%REQ(X-PX-BLOCK)%\" px_vid=\"%REQ(X-PX-VID)%\" px_uuid=\"%REQ(X-PX-UUID)%\" host=\"%REQ(:AUTHORITY)%\" flags=%RESPONSE_FLAGS%\n"
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              suppress_envoy_headers: true
+          route_config:
+            name: services
+            request_headers_to_add:
+            - header: {key: X-Real-IP, value: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"}
+              append_action: OVERWRITE_IF_EXISTS_OR_ADD
+            request_headers_to_remove: [x-envoy-internal, x-envoy-external-address]
+            virtual_hosts:
+            - name: pfsense
+              domains: [pfsense.bhenning.com, pfsense.brianhenning.com]
+              response_headers_to_add: &security_headers
+              - header: {key: X-Frame-Options, value: "DENY"}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              - header: {key: X-Content-Type-Options, value: "nosniff"}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              - header: {key: Referrer-Policy, value: "strict-origin-when-cross-origin"}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              - header: {key: Strict-Transport-Security, value: "max-age=31536000; includeSubDomains; preload"}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: pfsense
+                  timeout: 0s
+                  # Only retries when no part of the request reached the backend
+                  retry_policy: &retry
+                    retry_on: connect-failure,refused-stream,reset-before-request
+                    num_retries: 1
+            - name: vercel
+              domains: [vercel.bhenning.com, vercel.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              # Next.js APIs served by Vercel; must come before the general /api/ route
+              - match: {safe_regex: {regex: "/api/(nhl|nba|nfl|mlb|celsius|fahrenheit|lead|player-ads|player-analytics|player-heartbeat|player-metadata|weather|uuid|human|categorize|geocode|planets)(/.*)?"}}
+                route:
+                  cluster: vercel
+                  timeout: 0s
+                  retry_policy: *retry
+                  host_rewrite_literal: nextjs-website-alpha-weld.vercel.app
+              - match: {prefix: /api/graphql}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+                  prefix_rewrite: /graphql
+              - match: {prefix: /graphql}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+              - match: {prefix: /api/}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+              - match: {path: /api}
+                redirect: {path_redirect: /api/}
+              - match: {prefix: /}
+                route:
+                  cluster: vercel
+                  timeout: 0s
+                  retry_policy: *retry
+                  host_rewrite_literal: nextjs-website-alpha-weld.vercel.app
+            # Goes through the Cloudflare edge so HUMAN bot protection on vercel.bhenning.com fires
+            - name: bookkeeper
+              domains: [bookkeeper.bhenning.com, bookkeeper.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: bookkeeper
+                  timeout: 0s
+                  retry_policy: *retry
+                  host_rewrite_literal: vercel.bhenning.com
+            - name: netlify
+              domains: [netlify.bhenning.com, netlify.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /api/graphql}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+                  prefix_rewrite: /graphql
+              - match: {prefix: /graphql}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+              - match: {prefix: /api/}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+              - match: {path: /api}
+                redirect: {path_redirect: /api/}
+              - match: {prefix: /}
+                route:
+                  cluster: vercel
+                  timeout: 0s
+                  retry_policy: *retry
+                  host_rewrite_literal: nextjs-website-alpha-weld.vercel.app
+            - name: finance
+              domains: [finance.bhenning.com, finance.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              # Block sensitive endpoints from external access
+              - match: {safe_regex: {regex: "(/|%2[Ff])+(actuator|performance|graphiql).*"}}
+                direct_response: {status: 403, body: {inline_string: "403 Forbidden\n"}}
+              - match: {prefix: /}
+                route:
+                  cluster: finance
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: influxdb
+              domains: [influxdb.bhenning.com, influxdb.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: influxdb
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: forgejo
+              domains: [forgejo.bhenning.com, forgejo.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: forgejo
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: ddwrt
+              domains: [ddwrt.bhenning.com, ddwrt.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: ddwrt
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: jellyfin
+              domains: [jellyfin.bhenning.com, jellyfin.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: jellyfin
+                  timeout: 0s
+                  retry_policy: *retry
+            # Only X-Frame-Options is set here, so the console iframe works (as in nginx)
+            - name: proxmox
+              domains: [proxmox.bhenning.com, proxmox.brianhenning.com]
+              response_headers_to_add:
+              - header: {key: X-Frame-Options, value: SAMEORIGIN}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: proxmox
+                  timeout: 0s
+                  retry_policy: *retry
+                  idle_timeout: 604800s
+                  upgrade_configs: [{upgrade_type: websocket}]
+            - name: switch0
+              domains: [switch0.bhenning.com, switch0.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: switch0
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: switch1
+              domains: [switch1.bhenning.com, switch1.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: switch1
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: frigate
+              domains: [frigate.bhenning.com, frigate.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: frigate
+                  timeout: 0s
+                  retry_policy: *retry
+                  idle_timeout: 3600s
+                  upgrade_configs: [{upgrade_type: websocket}]
+            - name: calendar
+              domains: [calendar.bhenning.com, calendar.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: calendar
+                  timeout: 0s
+                  retry_policy: *retry
+                request_headers_to_add:
+                - header: {key: X-Forwarded-Host, value: "%REQ(:AUTHORITY)%"}
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+            - name: ecobee
+              domains: [ecobee.bhenning.com, ecobee.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: ecobee
+                  timeout: 0s
+                  retry_policy: *retry
+                request_headers_to_add:
+                - header: {key: X-Forwarded-Host, value: "%REQ(:AUTHORITY)%"}
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+            - name: hdhomerun
+              domains: [hdhomerun.bhenning.com, hdhomerun.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: hdhomerun
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: keylight
+              domains: [keylight.bhenning.com, keylight.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: keylight
+                  timeout: 0s
+                  retry_policy: *retry
+            - name: immich
+              domains: [immich.bhenning.com, immich.brianhenning.com]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                route:
+                  cluster: immich
+                  timeout: 0s
+                  retry_policy: *retry
+                  idle_timeout: 600s
+                  upgrade_configs: [{upgrade_type: websocket}]
+            - name: default
+              domains: ["*"]
+              response_headers_to_add: *security_headers
+              routes:
+              - match: {prefix: /}
+                direct_response: {status: 404, body: {inline_string: "404 Not Found\n"}}
+    - name: brianhenning-http1
+      filter_chain_match:
+        server_names: [proxmox.brianhenning.com, switch0.brianhenning.com]
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [http/1.1]
+            tls_params: *tls_params
+            tls_certificates: &brianhenning_cert
+            - certificate_chain: {filename: /etc/envoy/certs/brianhenning.fullchain.pem}
+              private_key: {filename: /etc/envoy/certs/brianhenning.privkey.pem}
+      filters: *http_filters
+    - name: brianhenning
+      filter_chain_match:
+        server_names: ["*.brianhenning.com"]
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [h2, http/1.1]
+            tls_params: *tls_params
+            tls_certificates: *brianhenning_cert
+      filters: *http_filters
+    # Everything else, including clients that send no SNI
+    - name: bhenning-default
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [h2, http/1.1]
+            tls_params: *tls_params
+            tls_certificates: *bhenning_cert
+      filters: *http_filters
+
+  # TCP streams
+  - name: forgejo-ssh
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 2222 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: forgejo-ssh
+          cluster: forgejo-ssh
+          idle_timeout: 600s
+  - name: postgresql
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 5432 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: postgresql
+          cluster: postgresql
+          idle_timeout: 600s
+  - name: printer
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 9100 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: printer
+          cluster: printer
+          idle_timeout: 600s
+  - name: hdhomerun-stream
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 5004 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: hdhomerun-stream
+          cluster: hdhomerun-stream
+          idle_timeout: 600s
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            tls_params: *tls_params
+            tls_certificates: *bhenning_cert
+  - name: tapo-camera-office
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 554 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tapo-camera-office
+          cluster: tapo-camera-office
+          idle_timeout: 600s
+  - name: tapo-camera-east
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 555 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tapo-camera-east
+          cluster: tapo-camera-east
+          idle_timeout: 600s
+  - name: tapo-camera-west
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 556 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tapo-camera-west
+          cluster: tapo-camera-west
+          idle_timeout: 600s
+  - name: kasa-frontdoor
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 557 # listen
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: kasa-frontdoor
+          cluster: kasa-frontdoor
+          idle_timeout: 600s
+
+  clusters:
+  # LAN backends over TLS: certificates are not verified (as in nginx)
+  - name: pfsense
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: &http1
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        # Drop idle connections before the backends do, to avoid reusing a closed one
+        common_http_protocol_options: {idle_timeout: 3s}
+        explicit_http_config:
+          http_protocol_options:
+            # Some appliances expect "Host:" rather than "host:"
+            header_key_format: {proper_case_words: {}}
+    load_assignment:
+      cluster_name: pfsense
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.1, port_value: 8006}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: pfsense
+        common_tls_context:
+          tls_params: *tls_params
+  - name: finance
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: finance
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 8443}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          tls_params: *tls_params
+  - name: ddwrt
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: ddwrt
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.2, port_value: 443}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          tls_params: *tls_params
+  - name: proxmox
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        common_http_protocol_options: {idle_timeout: 3s}
+        upstream_http_protocol_options: {auto_sni: true}
+        explicit_http_config:
+          http_protocol_options:
+            header_key_format: {proper_case_words: {}}
+    load_assignment:
+      cluster_name: proxmox
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.5, port_value: 8006}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          tls_params: *tls_params
+  - name: frigate
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: frigate
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.7.175, port_value: 8971}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: frigate
+        common_tls_context:
+          tls_params: *tls_params
+
+  # Public backends: certificates are verified
+  - name: vercel
+    connect_timeout: 60s
+    wait_for_warm_on_init: false # start even if DNS is unavailable
+    cluster_type:
+      name: envoy.clusters.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        dns_lookup_family: V4_ONLY
+        dns_failure_refresh_rate: {base_interval: 2s, max_interval: 10s}
+        dns_refresh_rate: 300s
+        typed_dns_resolver_config:
+          name: envoy.network.dns_resolver.cares
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig
+            resolvers:
+            - socket_address: {address: 192.168.10.1, port_value: 53}
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: vercel
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: nextjs-website-alpha-weld.vercel.app, port_value: 443}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: nextjs-website-alpha-weld.vercel.app
+        common_tls_context:
+          tls_params: *tls_params
+          validation_context:
+            trusted_ca: {filename: /etc/ssl/certs/ca-certificates.crt}
+            match_typed_subject_alt_names:
+            - {san_type: DNS, matcher: {exact: nextjs-website-alpha-weld.vercel.app}}
+  # Must use 1.1.1.1: local DNS resolves vercel.bhenning.com back to this proxy
+  - name: bookkeeper
+    connect_timeout: 60s
+    wait_for_warm_on_init: false # start even if DNS is unavailable
+    cluster_type:
+      name: envoy.clusters.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        dns_lookup_family: V4_ONLY
+        dns_failure_refresh_rate: {base_interval: 2s, max_interval: 10s}
+        dns_refresh_rate: 300s
+        typed_dns_resolver_config:
+          name: envoy.network.dns_resolver.cares
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig
+            resolvers:
+            - socket_address: {address: 1.1.1.1, port_value: 53}
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: bookkeeper
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: vercel.bhenning.com, port_value: 443}}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: vercel.bhenning.com
+        common_tls_context:
+          tls_params: *tls_params
+          validation_context:
+            trusted_ca: {filename: /etc/ssl/certs/ca-certificates.crt}
+            match_typed_subject_alt_names:
+            - {san_type: DNS, matcher: {exact: vercel.bhenning.com}}
+
+  # LAN backends over plain HTTP
+  - name: forgejo
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: forgejo
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 80}}}
+  - name: influxdb
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: influxdb
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 8086}}}
+  - name: switch0
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: switch0
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.30, port_value: 80}}}
+  - name: switch1
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: switch1
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.31, port_value: 80}}}
+  - name: jellyfin
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: jellyfin
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.7.175, port_value: 8096}}}
+  - name: hdhomerun
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: hdhomerun
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.60, port_value: 80}}}
+  - name: keylight
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: keylight
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.4.23, port_value: 9123}}}
+  - name: immich
+    connect_timeout: 60s
+    type: STATIC
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: immich
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 2283}}}
+
+  # Kubernetes services
+  - name: calendar
+    connect_timeout: 60s
+    wait_for_warm_on_init: false # start even if DNS is unavailable
+    cluster_type:
+      name: envoy.clusters.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        dns_lookup_family: V4_ONLY
+        dns_failure_refresh_rate: {base_interval: 2s, max_interval: 10s}
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: calendar
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: calendar-app.default.svc.cluster.local., port_value: 8000}}}
+  - name: ecobee
+    connect_timeout: 60s
+    wait_for_warm_on_init: false # start even if DNS is unavailable
+    cluster_type:
+      name: envoy.clusters.dns
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+        dns_lookup_family: V4_ONLY
+        dns_failure_refresh_rate: {base_interval: 2s, max_interval: 10s}
+    typed_extension_protocol_options: *http1
+    load_assignment:
+      cluster_name: ecobee
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: ecobee-manager.default.svc.cluster.local., port_value: 8080}}}
+
+  # TCP streams
+  - name: forgejo-ssh
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: forgejo-ssh
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 2222}}}
+  - name: postgresql
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: postgresql
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.10, port_value: 5432}}}
+  - name: printer
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: printer
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.4.22, port_value: 9100}}}
+  - name: hdhomerun-stream
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: hdhomerun-stream
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.10.60, port_value: 5004}}}
+  - name: tapo-camera-office
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: tapo-camera-office
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.7.247, port_value: 554}}}
+  - name: tapo-camera-east
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: tapo-camera-east
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.7.219, port_value: 554}}}
+  - name: tapo-camera-west
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: tapo-camera-west
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.7.224, port_value: 554}}}
+  - name: kasa-frontdoor
+    connect_timeout: 5s
+    type: STATIC
+    load_assignment:
+      cluster_name: kasa-frontdoor
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: 192.168.4.29, port_value: 19443}}}

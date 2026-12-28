@@ -179,8 +179,8 @@ because local DNS resolves `vercel.bhenning.com` back to this proxy.
 ## Certificates
 
 ```bash
-./cert-expire-status.sh                        # Expiry of both certificates
-sh scripts/check-cert-expiry.sh <path> [...]   # Expiry and certificate/key match
+./scripts/cert-expire-status.sh                # Expiry of both certificates
+./scripts/check-cert-expiry.sh                 # Expiry and certificate/key match for certs/
 ```
 
 Certificates are baked into the nginx image by `proxy-toggle.sh` and `run-docker.sh`, and stored in a

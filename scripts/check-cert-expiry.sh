@@ -4,7 +4,8 @@
 # confirm that a certificate matches a given private key.
 #
 # Usage:
-#   sh scripts/check-cert-expiry.sh <path1> [<path2> ...]
+#   scripts/check-cert-expiry.sh                        # everything in certs/
+#   scripts/check-cert-expiry.sh <path1> [<path2> ...]  # specific files
 #
 # - You can pass certificate files (e.g., fullchain.pem) directly, or
 #   private keys (e.g., *.privkey.pem). For keys, the script will try
@@ -172,8 +173,20 @@ process_file() {
 }
 
 if [ "$#" -eq 0 ]; then
-  err "Usage: $0 <path-to-key-or-cert> [more ...]"
-  exit 2
+  # No paths given: check every key in certs/ with its certificate, plus any
+  # certificate that has no key next to it.
+  cd "$(dirname "$0")/.." || exit 2
+  for f in certs/*.privkey.pem certs/*.key; do
+    [ -f "$f" ] && set -- "$@" "$f"
+  done
+  for f in certs/*.fullchain.pem; do
+    [ -f "$f" ] && [ ! -f "${f%.fullchain.pem}.privkey.pem" ] && set -- "$@" "$f"
+  done
+  if [ "$#" -eq 0 ]; then
+    err "No certificates found in $(pwd)/certs"
+    err "Usage: $0 [<path-to-key-or-cert> ...]"
+    exit 2
+  fi
 fi
 
 for p in "$@"; do

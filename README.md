@@ -95,6 +95,9 @@ validated on the node first, and nginx is restored automatically if Envoy does n
   Changes to services must be made in both `nginx.conf` and `envoy/envoy.yaml`.
 - **Apply Envoy config or certificate changes:** run `./proxy-toggle.sh envoy` again.
 - **Apply nginx changes:** run `./run-k8.sh`. If Envoy is live, nginx is updated but stays stopped.
+- **Error page:** shown for errors the proxy generates itself. The HTML is in both `nginx.conf`
+  (`$error_page_html`) and `envoy/envoy.yaml` (`local_reply_config`, where a literal `%` is `%%`).
+  New nginx server blocks need `include /etc/nginx/error-page.conf;`.
 - **Upgrade Envoy:** change `ENVOY_IMAGE` in `proxy-toggle.sh`.
 - **Logs:** `kubectl logs -l app=envoy-reverse-proxy -f`
 - **Admin interface:** `kubectl port-forward deployment/envoy-reverse-proxy 9901`, then open

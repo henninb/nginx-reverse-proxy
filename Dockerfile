@@ -6,6 +6,7 @@ RUN rm /etc/nginx/nginx.conf
 
 # COPY ./nginx.conf /etc/nginx/conf.d/default.conf
 COPY ./nginx.conf /etc/nginx/nginx.conf
+COPY ./error-page.conf /etc/nginx/error-page.conf
 # COPY ./proxy.crt /etc/ssl/certs/
 # COPY ./proxy.key /etc/ssl/private/
 

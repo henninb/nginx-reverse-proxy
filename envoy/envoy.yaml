@@ -84,6 +84,69 @@ static_resources:
               log_format:
                 text_format_source:
                   inline_string: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT% - - [%START_TIME(%d/%b/%Y:%H:%M:%S %z)%] \"%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %PROTOCOL%\" %RESPONSE_CODE% %BYTES_SENT% \"%REQ(REFERER)%\" \"%REQ(USER-AGENT)%\" px_block=\"%REQ(X-PX-BLOCK)%\" px_vid=\"%REQ(X-PX-VID)%\" px_uuid=\"%REQ(X-PX-UUID)%\" host=\"%REQ(:AUTHORITY)%\" flags=%RESPONSE_FLAGS%\n"
+          # Error page for browsers. Applies only to errors Envoy generates itself;
+          # error pages from the services pass through. Other clients get plain text.
+          local_reply_config:
+            mappers:
+            - filter:
+                and_filter:
+                  filters:
+                  - status_code_filter:
+                      comparison: {op: GE, value: {default_value: 500, runtime_key: error_page_500}}
+                  - header_filter:
+                      header: {name: accept, string_match: {contains: text/html}}
+              body: {inline_string: "This service is not responding right now. It may be restarting or switched off."}
+              headers_to_add: &no_store
+              - header: {key: Cache-Control, value: no-store}
+                append_action: OVERWRITE_IF_EXISTS_OR_ADD
+              body_format_override: &error_page
+                content_type: text/html; charset=utf-8
+                text_format_source:
+                  inline_string: |
+                    <!doctype html>
+                    <html lang="en">
+                    <head>
+                    <meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <title>Error %RESPONSE_CODE%</title>
+                    <style>
+                    :root { color-scheme: light dark; --bg: #f5f6f8; --fg: #1c2430; --muted: #5b6675; --line: #d5dae1; --accent: #2f5fa8; }
+                    @media (prefers-color-scheme: dark) { :root { --bg: #14181f; --fg: #e8ebf0; --muted: #9aa5b4; --line: #303845; --accent: #86aee8; } }
+                    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 1rem/1.6 system-ui, sans-serif; }
+                    main { max-width: 30rem; padding: 2rem; }
+                    h1 { margin: 0 0 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); font-size: 3.5rem; font-weight: 600; line-height: 1; }
+                    p { margin: 0 0 1.5rem; color: var(--muted); font-size: 1.125rem; }
+                    a { color: var(--accent); }
+                    </style>
+                    </head>
+                    <body>
+                    <main>
+                    <h1>%RESPONSE_CODE%</h1>
+                    <p>%LOCAL_REPLY_BODY%</p>
+                    <a href="">Try again</a>
+                    </main>
+                    </body>
+                    </html>
+            - filter:
+                and_filter:
+                  filters:
+                  - status_code_filter:
+                      comparison: {op: EQ, value: {default_value: 404, runtime_key: error_page_404}}
+                  - header_filter:
+                      header: {name: accept, string_match: {contains: text/html}}
+              body: {inline_string: "There is no service at this address."}
+              headers_to_add: *no_store
+              body_format_override: *error_page
+            - filter:
+                and_filter:
+                  filters:
+                  - status_code_filter:
+                      comparison: {op: EQ, value: {default_value: 403, runtime_key: error_page_403}}
+                  - header_filter:
+                      header: {name: accept, string_match: {contains: text/html}}
+              body: {inline_string: "Access to this page is not allowed."}
+              headers_to_add: *no_store
+              body_format_override: *error_page
           http_filters:
           - name: envoy.filters.http.router
             typed_config:

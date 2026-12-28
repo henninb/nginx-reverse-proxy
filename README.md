@@ -2,8 +2,8 @@
 
 Nginx reverse proxy that terminates TLS for `*.bhenning.com` and `*.brianhenning.com` and routes
 traffic to internal services. It runs on Kubernetes with `hostNetwork: true`, binding directly to
-port 443 on the node. The live proxy can be [switched](#switch-between-proxies) between nginx, Envoy, Traefik
-and HAProxy.
+port 443 on the node. The live proxy can be [switched](#switch-between-proxies) between nginx, Envoy, Traefik,
+HAProxy and Caddy.
 
 - TLS termination, with the certificate selected by SNI
 - HTTP reverse proxying, plus TCP stream proxying
@@ -11,7 +11,7 @@ and HAProxy.
 
 ## Prerequisites
 
-- For nginx only: `docker` or `podman`, and SSH access to `debian-k8s-worker-01`
+- For nginx and Caddy only: `docker` or `podman`, and SSH access to `debian-k8s-worker-01`
 - `kubectl` configured for the cluster, and `openssl`
 - Certificate files in `certs/` (ignored by git):
   - `bhenning.fullchain.pem`, `bhenning.privkey.pem`
@@ -60,7 +60,7 @@ kubectl delete configmap nginx-config --ignore-not-found   # From older deployme
 
 # The other proxies, if deployed
 ./proxy-toggle.sh preview-stop
-for p in envoy traefik haproxy; do
+for p in envoy traefik haproxy caddy; do
   kubectl delete deployment "$p-reverse-proxy" --ignore-not-found
   kubectl delete configmap "$p-reverse-proxy-config" --ignore-not-found
   kubectl delete secret "$p-reverse-proxy-tls" --ignore-not-found
@@ -69,7 +69,7 @@ done
 
 ## Switch between proxies
 
-Envoy v1.40.2, Traefik v3.8.3 and HAProxy 3.5.1 are set up as replacements for nginx, with the same
+Envoy v1.40.2, Traefik v3.8.3, HAProxy 3.5.1 and Caddy 2.11.9 are set up as replacements for nginx, with the same
 hostnames, routes and TCP streams. All of them need the same ports on `debian-k8s-worker-01`, so only one
 is live at a time.
 The others stay deployed with 0 replicas.
@@ -80,9 +80,11 @@ The others stay deployed with 0 replicas.
 ./proxy-toggle.sh envoy             # Deploy the current Envoy config and make it live
 ./proxy-toggle.sh traefik           # Deploy the current Traefik config and make it live
 ./proxy-toggle.sh haproxy           # Deploy the current HAProxy config and make it live
+./proxy-toggle.sh caddy             # Deploy the current Caddy config and make it live
 
 ./proxy-toggle.sh preview haproxy   # Run HAProxy beside the live proxy, on ports +10000 (443 -> 10443)
 ./proxy-toggle.sh preview traefik   # The same for Traefik
+./proxy-toggle.sh preview caddy     # The same for Caddy
 ./proxy-toggle.sh preview envoy     # The same for Envoy; only one preview runs at a time
 ./proxy-toggle.sh compare           # Compare status codes from the live proxy and the preview
 ./proxy-toggle.sh preview-stop      # Remove the preview
@@ -93,19 +95,20 @@ config is checked on the node first, each key must match its certificate, and th
 not start. A successful switch also removes the preview; a failed one leaves it running.
 
 - **Changing services:** make the change in `nginx/nginx.conf`, `envoy/envoy.yaml`,
-  `traefik/dynamic.yaml` and `haproxy/haproxy.cfg`. Keep the `# listen` comments in the Envoy and Traefik files; the preview uses them.
+  `traefik/dynamic.yaml`, `haproxy/haproxy.cfg` and `caddy/Caddyfile`. Keep the `# listen` comments in the Envoy and Traefik files; the preview uses them.
 - **Apply config or certificate changes:** run `./proxy-toggle.sh` with the name of the live proxy again.
   It always deploys what is in this repository, committed or not.
 - **Error page:** shown for errors the proxy generates itself. The HTML is in `nginx/nginx.conf`
   (`$error_page_html`), `envoy/envoy.yaml` (`local_reply_config`), `traefik/dynamic.yaml`
-  (`error-page-html`) and `haproxy/error.html`. For Envoy and HAProxy, write a literal `%` as `%%`. New nginx server blocks need
+  (`error-page-html`), `haproxy/error.html` and `caddy/error.html`. For Envoy and HAProxy, write a literal `%` as `%%`. New nginx server blocks need
   `include /etc/nginx/error-page.conf;`.
 - **Upgrade a proxy:** change `ENVOY_IMAGE`, `TRAEFIK_IMAGE` or `HAPROXY_IMAGE` in `proxy-toggle.sh`. For
-  nginx, change `nginx/Dockerfile`.
+  nginx, change `nginx/Dockerfile`. For Caddy, change both version numbers in `caddy/Dockerfile`.
 - **Logs:** `kubectl logs -l app=envoy-reverse-proxy -f`, with the name of the proxy in place of `envoy`
 - **Status pages:** run `kubectl port-forward deployment/envoy-reverse-proxy 9901` (or `traefik-`,
   `haproxy-`), then open `http://localhost:9901`. For Traefik, open `http://localhost:9901/dashboard/`.
-  They listen only on the node's loopback address.
+  They listen only on the node's loopback address. Caddy has no status page, only metrics at
+  `http://localhost:9901/metrics`.
 
 ### Traefik files
 
@@ -123,20 +126,34 @@ not start. A successful switch also removes the preview; a failed one leaves it 
 | `haproxy/certs.list` | Certificates, and which hostnames are HTTP/1.1 only |
 | `haproxy/error.html` | Error page |
 
+### Caddy files
+
+| File | Contents |
+|---|---|
+| `caddy/Caddyfile` | Ports, routes, services, certificates and timeouts |
+| `caddy/error.html` | Error page |
+| `caddy/Dockerfile` | Builds Caddy with the `caddy-l4` plugin, which the TCP streams need |
+
+The image is built and copied to the node like the nginx one, but only when the Dockerfile changes.
+The config and certificates are mounted. Automatic certificates are off; Caddy uses the files in
+`certs/`.
+
 ### Differences
 
-| Behavior | nginx | Envoy | Traefik | HAProxy |
-|---|---|---|---|---|
-| Unknown hostname or bare IP | pfSense | 404 | 404 | 404 |
-| Backend unreachable | 502 | 503 | 502 | 503 |
-| Request body limit | 1 MB, except Immich (50 GB) | None | None | None |
-| Time limit for a whole request upload | None | None | 60 s, except Forgejo, Immich and Proxmox | None |
-| Error page is sent to | Every client | Browsers | Browsers | Every client |
-| 502, 503 and 504 pages sent by a service | Passed through | Passed through | Replaced by the error page in browsers | Passed through |
-| `X-Forwarded-For` sent by the client | Kept, client address added | Kept, client address added | Replaced by the client address | Kept, client address added |
-| Paths containing `/../` or `/./` | Resolved | Resolved | Resolved | Refused with 400 |
-| Certificates of public backends | Not verified | Verified | Verified | Verified |
-| DNS unavailable at startup | Does not start | Starts; affected services return 503 | Starts; affected services return 502 | Starts; affected services return 503 |
+| Behavior | nginx | Envoy | Traefik | HAProxy | Caddy |
+|---|---|---|---|---|---|
+| Unknown hostname or bare IP | pfSense | 404 | 404 | 404 | 404 |
+| Backend unreachable | 502 | 503 | 502 | 503 | 502 |
+| Request body limit | 1 MB, except Immich (50 GB) | None | None | None | None |
+| Time limit for a whole request upload | None | None | 60 s, except Forgejo, Immich and Proxmox | None | None |
+| Error page is sent to | Every client | Browsers | Browsers | Every client | Every client |
+| 502, 503 and 504 pages sent by a service | Passed through | Passed through | Replaced by the error page in browsers | Passed through | Passed through |
+| `X-Forwarded-For` sent by the client | Kept, client address added | Kept, client address added | Replaced by the client address | Kept, client address added | Replaced by the client address |
+| Paths containing `/../` or `/./` | Resolved | Resolved | Resolved | Refused with 400 | Refused with 400 |
+| Certificates of public backends | Not verified | Verified | Verified | Verified | Verified |
+| DNS unavailable at startup | Does not start | Starts; affected services return 503 | Starts; affected services return 502 | Starts; affected services return 503 | Starts; affected services return 502 |
+| Request headers with `_` in the name | Kept | Kept | Kept | Kept | Dropped |
+| Time limit for connecting to a TCP stream backend | 5 s | 5 s | 5 s | 5 s | None (system default) |
 
 ## Services
 

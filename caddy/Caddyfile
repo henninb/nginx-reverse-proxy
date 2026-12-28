@@ -1,0 +1,327 @@
+# Caddy equivalent of nginx/nginx.conf. Deployed by ./proxy-toggle.sh.
+#
+# When running as a preview, the port on the "https_port" line and on every line
+# that opens a ":<port>" block is shifted by +10000.
+{
+	https_port 443
+	# Certificates come from certs/, and nothing should listen on port 80
+	auto_https off
+	admin off
+	persist_config off
+	# Certificate for clients that send no SNI or an unknown name
+	default_sni *.bhenning.com
+	fallback_sni *.bhenning.com
+	# Check for refused requests before anything else
+	order error first
+	metrics
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 60s
+			idle 65s
+		}
+	}
+
+	# --- TCP streams ------------------------------------------------------------
+
+	layer4 {
+		# Forgejo SSH
+		:2222 {
+			route {
+				proxy 192.168.10.10:2222
+			}
+		}
+		# PostgreSQL
+		:5432 {
+			route {
+				proxy 192.168.10.10:5432
+			}
+		}
+		# Printer
+		:9100 {
+			route {
+				proxy 192.168.4.22:9100
+			}
+		}
+		# HDHomeRun stream, with TLS ended here
+		:5004 {
+			route {
+				tls {
+					connection_policy {
+						default_sni *.bhenning.com
+						fallback_sni *.bhenning.com
+					}
+				}
+				proxy 192.168.10.60:5004
+			}
+		}
+		# Tapo camera, office
+		:554 {
+			route {
+				proxy 192.168.7.247:554
+			}
+		}
+		# Tapo camera, east
+		:555 {
+			route {
+				proxy 192.168.7.219:554
+			}
+		}
+		# Tapo camera, west
+		:556 {
+			route {
+				proxy 192.168.7.224:554
+			}
+		}
+		# Kasa camera, front door
+		:557 {
+			route {
+				proxy 192.168.4.29:19443
+			}
+		}
+	}
+}
+
+# --- Shared blocks --------------------------------------------------------------
+
+(security_headers) {
+	header {
+		>X-Frame-Options DENY
+		>X-Content-Type-Options nosniff
+		>Referrer-Policy strict-origin-when-cross-origin
+		>Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+	}
+}
+
+# Only X-Frame-Options, so the Proxmox console iframe works (as in nginx)
+(console_iframe) {
+	header >X-Frame-Options SAMEORIGIN
+}
+
+# Logging, path checks and the error page. Applies only to errors Caddy generates
+# itself; error pages from the services pass through.
+# import common <headers snippet>
+(common) {
+	import {args[0]}
+	log
+
+	# Refuse "/../" and "/./", also when encoded. Browsers never send them, and
+	# Caddy would pass them on, which could hide a path from the rules below.
+	@dots vars_regexp {path} (^|/)\.\.?(;[^/]*)?(/|$)
+	error @dots 400
+
+	handle_errors {
+		import {args[0]}
+		header Cache-Control no-store
+		root /etc/caddy
+		rewrite /error.html
+		templates
+		file_server
+	}
+}
+
+# Caddy sets X-Forwarded-For and X-Forwarded-Proto itself
+(request_headers) {
+	header_up Host {host}
+	header_up X-Real-IP {remote_host}
+}
+
+# Drop idle connections before the services do, to avoid reusing a closed one
+(timeouts) {
+	dial_timeout 60s
+	keepalive 3s
+}
+
+# LAN service over plain HTTP
+# import http_service <address> [<response timeout>]
+(http_service) {
+	reverse_proxy {args[0]} {
+		import request_headers
+		transport http {
+			import timeouts
+			response_header_timeout {args[1]}
+		}
+	}
+}
+
+# LAN service over TLS: the certificate is not verified (as in nginx)
+(https_service) {
+	reverse_proxy https://{args[0]} {
+		import request_headers
+		transport http {
+			import timeouts
+			response_header_timeout {args[1]}
+			tls_insecure_skip_verify
+			versions 1.1
+		}
+	}
+}
+
+# Public service: the certificate is verified
+# import public_service <hostname> <DNS server>
+(public_service) {
+	reverse_proxy https://{args[0]} {
+		header_up Host {args[0]}
+		header_up X-Real-IP {remote_host}
+		header_up -X-Forwarded-Host
+		transport http {
+			import timeouts
+			response_header_timeout 60s
+			resolvers {args[1]}
+		}
+	}
+}
+
+(vercel_app) {
+	import public_service nextjs-website-alpha-weld.vercel.app 192.168.10.1
+}
+
+(finance_api) {
+	redir /api /api/{?query} 301
+	@finance_api path /api/* /graphql*
+	handle @finance_api {
+		uri path_regexp ^/api/graphql /graphql
+		import https_service 192.168.10.10:8443 60s
+	}
+}
+
+# --- HTTP -----------------------------------------------------------------------
+
+https://pfsense.bhenning.com, https://pfsense.brianhenning.com {
+	import common security_headers
+	import https_service 192.168.10.1:8006 60s
+}
+
+# The site is on Vercel, the API is the finance service
+https://vercel.bhenning.com, https://vercel.brianhenning.com {
+	import common security_headers
+	route {
+		# Next.js APIs served by Vercel; must come before the general /api/ route
+		@nextjs_api path_regexp ^/api/(nhl|nba|nfl|mlb|celsius|fahrenheit|lead|player-ads|player-analytics|player-heartbeat|player-metadata|weather|uuid|human|categorize|geocode|planets)(/.*)?$
+		handle @nextjs_api {
+			import vercel_app
+		}
+		import finance_api
+		handle {
+			import vercel_app
+		}
+	}
+}
+
+https://netlify.bhenning.com, https://netlify.brianhenning.com {
+	import common security_headers
+	route {
+		import finance_api
+		handle {
+			import vercel_app
+		}
+	}
+}
+
+# Goes through the Cloudflare edge so HUMAN bot protection on vercel.bhenning.com
+# fires. Needs 1.1.1.1: local DNS resolves vercel.bhenning.com back to this proxy.
+https://bookkeeper.bhenning.com, https://bookkeeper.brianhenning.com {
+	import common security_headers
+	import public_service vercel.bhenning.com 1.1.1.1
+}
+
+https://finance.bhenning.com, https://finance.brianhenning.com {
+	import common security_headers
+	# Block sensitive endpoints from external access
+	@blocked vars_regexp {path} (?i)^/+(actuator|performance|graphiql)
+	error @blocked 403
+	import https_service 192.168.10.10:8443 60s
+}
+
+https://influxdb.bhenning.com, https://influxdb.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.10.10:8086 60s
+}
+
+https://forgejo.bhenning.com, https://forgejo.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.10.10:80 60s
+}
+
+https://ddwrt.bhenning.com, https://ddwrt.brianhenning.com {
+	import common security_headers
+	import https_service 192.168.10.2:443 60s
+}
+
+https://jellyfin.bhenning.com, https://jellyfin.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.7.175:8096 60s
+}
+
+# HTTP/1.1 only (nginx: http2 off)
+https://proxmox.bhenning.com, https://proxmox.brianhenning.com {
+	tls {
+		alpn http/1.1
+	}
+	import common console_iframe
+	import https_service 192.168.10.5:8006 7d
+}
+
+# HTTP/1.1 only (nginx: http2 off)
+https://switch0.bhenning.com, https://switch0.brianhenning.com {
+	tls {
+		alpn http/1.1
+	}
+	import common security_headers
+	import http_service 192.168.10.30:80 60s
+}
+
+https://switch1.bhenning.com, https://switch1.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.10.31:80 60s
+}
+
+https://frigate.bhenning.com, https://frigate.brianhenning.com {
+	import common security_headers
+	import https_service 192.168.7.175:8971 1h
+}
+
+https://calendar.bhenning.com, https://calendar.brianhenning.com {
+	import common security_headers
+	import http_service calendar-app.default.svc.cluster.local:8000 60s
+}
+
+https://ecobee.bhenning.com, https://ecobee.brianhenning.com {
+	import common security_headers
+	import http_service ecobee-manager.default.svc.cluster.local:8080 60s
+}
+
+https://hdhomerun.bhenning.com, https://hdhomerun.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.10.60:80 60s
+}
+
+https://keylight.bhenning.com, https://keylight.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.4.23:9123 60s
+}
+
+https://immich.bhenning.com, https://immich.brianhenning.com {
+	import common security_headers
+	import http_service 192.168.10.10:2283 10m
+}
+
+# Unknown hostname or bare IP. These two sites also load the certificates that all
+# the other sites use.
+https://*.brianhenning.com {
+	tls /etc/caddy/certs/brianhenning.fullchain.pem /etc/caddy/certs/brianhenning.privkey.pem
+	import common security_headers
+	error 404
+}
+
+https:// {
+	tls /etc/caddy/certs/bhenning.fullchain.pem /etc/caddy/certs/bhenning.privkey.pem
+	import common security_headers
+	error 404
+}
+
+# Metrics; reachable only from the node itself
+http://:9901 {
+	bind 127.0.0.1
+	metrics
+}

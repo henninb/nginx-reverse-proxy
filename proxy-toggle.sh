@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# proxy-toggle.sh — Deploy nginx, Envoy, Traefik or HAProxy as the live reverse proxy
+# proxy-toggle.sh — Deploy nginx, Envoy, Traefik, HAProxy or Caddy as the live reverse proxy
 # -----------------------------------------------------------------------------
 # All proxies use hostNetwork and the same ports on the same node, so only one
 # is live at a time. The others stay deployed with 0 replicas.
 #
-# Needs kubectl, openssl, the certificate files in certs/ and, for nginx,
-# docker or podman plus SSH access to the node.
+# Needs kubectl, openssl, the certificate files in certs/ and, for nginx and
+# Caddy, docker or podman plus SSH access to the node.
 #
 # "preview" runs one of them (except nginx) next to the live proxy with every
 # port shifted by +10000 (443 -> 10443), without touching live traffic.
@@ -19,7 +19,7 @@ TRAEFIK_IMAGE="docker.io/library/traefik:v3.8.3"
 HAPROXY_IMAGE="docker.io/library/haproxy:3.5.1-alpine"
 WORKER_NODE="debian-k8s-worker-01"
 NAMESPACE="default"
-PREVIEWABLE=(envoy traefik haproxy)
+PREVIEWABLE=(envoy traefik haproxy caddy)
 PROXIES=(nginx "${PREVIEWABLE[@]}")
 NGINX="nginx-reverse-proxy"   # Deployments are named <proxy>-reverse-proxy
 CHECK="proxy-config-check"
@@ -45,9 +45,10 @@ Usage: $0 <command>
   envoy             Deploy the current Envoy config and make Envoy live
   traefik           Deploy the current Traefik config and make Traefik live
   haproxy           Deploy the current HAProxy config and make HAProxy live
+  caddy             Deploy the current Caddy config and make Caddy live
 
-  preview <proxy>   Run envoy, traefik or haproxy next to the live proxy, on
-                    ports +$PREVIEW_OFFSET
+  preview <proxy>   Run envoy, traefik, haproxy or caddy next to the live proxy,
+                    on ports +$PREVIEW_OFFSET
   compare           Compare responses from the live proxy and the preview
   preview-stop      Remove the preview
 
@@ -190,7 +191,7 @@ EOF
   cleanup_check
 }
 
-# --- envoy, traefik and haproxy resources ------------------------------------
+# --- envoy, traefik, haproxy and caddy resources -----------------------------
 
 # render_config <file> <port offset>
 render_config() {
@@ -212,6 +213,18 @@ render_haproxy() {
     { print }' haproxy/haproxy.cfg
 }
 
+# Caddy has no marker either, because "caddy fmt" moves comments: the ports are on
+# the "https_port" line and on the lines that open a ":<port>" block.
+# render_caddy <port offset>
+render_caddy() {
+  awk -v off="$1" '
+    /^[ \t]*(https_port |(http:\/\/)?:)[0-9]+( [{])?$/ {
+      match($0, /[0-9]+/)
+      $0 = substr($0, 1, RSTART - 1) (substr($0, RSTART, RLENGTH) + off) substr($0, RSTART + RLENGTH)
+    }
+    { print }' caddy/Caddyfile
+}
+
 # Prints the whole config of a proxy, to detect changes.
 # config_text <proxy> <port offset>
 config_text() {
@@ -225,6 +238,9 @@ config_text() {
     haproxy)
       render_haproxy "$2"
       cat haproxy/certs.list haproxy/error.html ;;
+    caddy)
+      render_caddy "$2"
+      cat caddy/error.html ;;
   esac
 }
 
@@ -234,6 +250,7 @@ listen_ports() {
     envoy)   grep -oE '[0-9]+ # listen$' envoy/envoy.yaml ;;
     traefik) grep -oE '[0-9]+ # listen$' traefik/traefik.yaml ;;
     haproxy) sed -nE 's/^ *bind [^ ]*:([0-9]+).*/\1/p' haproxy/haproxy.cfg ;;
+    caddy)   sed -nE 's/^[[:blank:]]*(https_port |(http:\/\/)?:)([0-9]+)( \{)?$/\3/p' caddy/Caddyfile ;;
   esac | awk -v off="$2" '{print $1 + off}'
 }
 
@@ -261,6 +278,9 @@ apply_config() {
     haproxy)
       render_haproxy "$3" > "$dir/haproxy.cfg"
       cp haproxy/certs.list haproxy/error.html "$dir/" ;;
+    caddy)
+      render_caddy "$3" > "$dir/Caddyfile"
+      cp caddy/error.html "$dir/" ;;
   esac
   manifest=$(k create configmap "$2-config" --from-file="$dir" --dry-run=client -o yaml)
   rm -rf "$dir"
@@ -310,6 +330,23 @@ haproxy_container() {
   - {name: config, mountPath: /etc/haproxy/certs.list, subPath: certs.list, readOnly: true}
   - {name: config, mountPath: /etc/haproxy/error.html, subPath: error.html, readOnly: true}
   - {name: certs, mountPath: /etc/haproxy/certs, readOnly: true}
+EOF
+}
+
+# caddy_container <caddy command>
+caddy_container() {
+  cat <<EOF
+- name: caddy
+  image: $(caddy_image)
+  imagePullPolicy: Never
+  command: [caddy, $1, --config, /etc/caddy/Caddyfile]
+  # Caddy wants a writable data directory, although nothing here needs keeping
+  env:
+  - {name: XDG_DATA_HOME, value: /dev/shm}
+  volumeMounts:
+  - {name: config, mountPath: /etc/caddy/Caddyfile, subPath: Caddyfile, readOnly: true}
+  - {name: config, mountPath: /etc/caddy/error.html, subPath: error.html, readOnly: true}
+  - {name: certs, mountPath: /etc/caddy/certs, readOnly: true}
 EOF
 }
 
@@ -366,6 +403,9 @@ check_config() {
     haproxy)
       apply_config haproxy "$CHECK" "$2"
       haproxy_container ', -c' | pod_spec "$CHECK" true | run_check ;;
+    caddy)
+      apply_config caddy "$CHECK" "$2"
+      caddy_container validate | pod_spec "$CHECK" true | run_check ;;
     traefik)
       # Traefik has no validate mode and keeps running with a broken config, so
       # start it outside the host network and look for errors.
@@ -420,6 +460,7 @@ EOF
       case "$proxy" in
         envoy)   envoy_container "" ;;
         haproxy) haproxy_container "" ;;
+        caddy)   caddy_container run ;;
         traefik) traefik_container
                  echo '  command: [traefik, --configFile=/etc/traefik/traefik.yaml]' ;;
       esac
@@ -443,7 +484,7 @@ EOF
   } | k apply -f - >/dev/null
 }
 
-# --- nginx resources ---------------------------------------------------------
+# --- images built here -------------------------------------------------------
 
 # The tag is a hash of everything in the image, so it changes only when the
 # nginx files or certificates do.
@@ -453,24 +494,34 @@ nginx_image() {
   echo "docker.io/library/$NGINX:$hash"
 }
 
+# Contains only Caddy and its plugin; the config and certificates are mounted.
+caddy_image() {
+  echo "docker.io/library/caddy-reverse-proxy:$(sha256sum caddy/Dockerfile | cut -c1-12)"
+}
+
 # Builds the image and copies it to the node, unless the node already has it.
-ensure_nginx_image() {
-  local image=$1 found builder=docker
+# ensure_image <nginx|caddy> <image>
+ensure_image() {
+  local proxy=$1 image=$2 found builder=docker context=.
+  # nginx needs certs/ in its build context; Caddy must not get it
+  [[ "$proxy" == nginx ]] || context=$proxy
   found=$(ssh -n "$WORKER_NODE" "sudo ctr -n k8s.io images ls -q name==$image") \
     || die "Cannot check images on $WORKER_NODE over SSH. Live traffic was not changed."
   if [[ -n "$found" ]]; then
-    info "nginx is unchanged since its last build"
+    info "The $proxy image is unchanged since its last build"
     return
   fi
   command -v docker >/dev/null || builder=podman
   command -v "$builder" >/dev/null || die "docker or podman is required"
   info "Building $image..."
-  "$builder" build --network=host -f nginx/Dockerfile -t "$image" . \
-    || die "The nginx build failed. Live traffic was not changed."
+  "$builder" build --network=host -f "$proxy/Dockerfile" -t "$image" "$context" \
+    || die "The $proxy build failed. Live traffic was not changed."
   info "Copying the image to $WORKER_NODE..."
   "$builder" save "$image" | ssh "$WORKER_NODE" "sudo ctr -n k8s.io images import -" \
     || die "Could not copy the image. Live traffic was not changed."
 }
+
+# --- nginx resources ---------------------------------------------------------
 
 check_nginx() {
   info "Checking the nginx config on $WORKER_NODE..."
@@ -621,11 +672,12 @@ cmd_status() {
 cmd_preview() {
   local app other
   case "${1:-}" in
-    envoy|traefik|haproxy) ;;
-    *) die "Choose what to preview: $0 preview <envoy|traefik|haproxy>" ;;
+    envoy|traefik|haproxy|caddy) ;;
+    *) die "Choose what to preview: $0 preview <envoy|traefik|haproxy|caddy>" ;;
   esac
   app="$(app_of "$1")-preview"
   require_certs
+  [[ "$1" != caddy ]] || ensure_image caddy "$(caddy_image)"
   check_config "$1" "$PREVIEW_OFFSET"
   # Previews all use the same ports, so remove any other one
   for other in "${PREVIEWABLE[@]}"; do
@@ -664,7 +716,7 @@ retire_preview() {
 
 cmd_compare() {
   local ip tmp host live preview rc=0
-  [[ -n "$(preview_proxy)" ]] || die "The preview is not running. Start it with: $0 preview <envoy|traefik|haproxy>"
+  [[ -n "$(preview_proxy)" ]] || die "The preview is not running. Start it with: $0 preview <envoy|traefik|haproxy|caddy>"
   ip=$(node_ip)
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064
@@ -710,9 +762,10 @@ make_live() {
   require_certs
   if [[ "$proxy" == nginx ]]; then
     image=$(nginx_image)
-    ensure_nginx_image "$image"
+    ensure_image nginx "$image"
     check_nginx "$image"
   else
+    [[ "$proxy" != caddy ]] || ensure_image caddy "$(caddy_image)"
     check_config "$proxy" 0
     apply_secret "$app"
     apply_config "$proxy" "$app" 0
@@ -743,7 +796,7 @@ case "${1:-}" in
   preview)      cmd_preview "${2:-}" ;;
   preview-stop) cmd_preview_stop ;;
   compare)      cmd_compare ;;
-  nginx|envoy|traefik|haproxy)
+  nginx|envoy|traefik|haproxy|caddy)
                 make_live "$1" ;;
   *)            usage; exit 1 ;;
 esac

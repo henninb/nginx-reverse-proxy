@@ -2,25 +2,27 @@
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# proxy-toggle.sh — Deploy nginx or Envoy and make it the live reverse proxy
+# proxy-toggle.sh — Deploy nginx, Envoy, Traefik or HAProxy as the live reverse proxy
 # -----------------------------------------------------------------------------
-# Both proxies use hostNetwork and the same ports on the same node, so only one
-# is live at a time. The other one stays deployed with 0 replicas.
+# All proxies use hostNetwork and the same ports on the same node, so only one
+# is live at a time. The others stay deployed with 0 replicas.
 #
-# Needs kubectl, the certificate files in certs/ and, for nginx,
+# Needs kubectl, openssl, the certificate files in certs/ and, for nginx,
 # docker or podman plus SSH access to the node.
 #
-# "preview" runs Envoy next to the live proxy with every port shifted by +10000
-# (443 -> 10443), without touching live traffic.
+# "preview" runs one of them (except nginx) next to the live proxy with every
+# port shifted by +10000 (443 -> 10443), without touching live traffic.
 # -----------------------------------------------------------------------------
 
 ENVOY_IMAGE="envoyproxy/envoy:distroless-v1.40.2"
+TRAEFIK_IMAGE="docker.io/library/traefik:v3.8.3"
+HAPROXY_IMAGE="docker.io/library/haproxy:3.5.1-alpine"
 WORKER_NODE="debian-k8s-worker-01"
 NAMESPACE="default"
-NGINX="nginx-reverse-proxy"
-ENVOY="envoy-reverse-proxy"
-PREVIEW="envoy-reverse-proxy-preview"
-CHECK="envoy-config-check"
+PREVIEWABLE=(envoy traefik haproxy)
+PROXIES=(nginx "${PREVIEWABLE[@]}")
+NGINX="nginx-reverse-proxy"   # Deployments are named <proxy>-reverse-proxy
+CHECK="proxy-config-check"
 PREVIEW_OFFSET=10000
 CERTS=(certs/{bhenning,brianhenning}.{fullchain,privkey}.pem)
 
@@ -38,16 +40,22 @@ usage() {
   cat <<EOF
 Usage: $0 <command>
 
-  status         Show which proxy is live
-  preview        Run Envoy next to the live proxy on ports +$PREVIEW_OFFSET
-  compare        Compare responses from the live proxy and the preview
-  preview-stop   Remove the preview
-  envoy          Deploy the current Envoy config and make Envoy live
-  nginx          Deploy the current nginx config and make nginx live
+  status            Show which proxy is live
+  nginx             Deploy the current nginx config and make nginx live
+  envoy             Deploy the current Envoy config and make Envoy live
+  traefik           Deploy the current Traefik config and make Traefik live
+  haproxy           Deploy the current HAProxy config and make HAProxy live
 
-"envoy" and "nginx" also remove the preview once the switch succeeds.
+  preview <proxy>   Run envoy, traefik or haproxy next to the live proxy, on
+                    ports +$PREVIEW_OFFSET
+  compare           Compare responses from the live proxy and the preview
+  preview-stop      Remove the preview
+
+Making a proxy live also removes the preview once the switch succeeds.
 EOF
 }
+
+app_of() { echo "$1-reverse-proxy"; }
 
 indent() { sed "s/^/$(printf '%*s' "$1" '')/"; }
 
@@ -57,6 +65,25 @@ replicas() {
   out=$(k get deployment "$1" --ignore-not-found -o jsonpath='{.spec.replicas}') \
     || die "Cannot read deployment $1"
   echo "${out:-0}"
+}
+
+# Prints the proxies that are scaled up, optionally ignoring one.
+live_proxies() {
+  local p n
+  for p in "${PROXIES[@]}"; do
+    [[ "$p" != "${1:-}" ]] || continue
+    n=$(replicas "$(app_of "$p")") || exit 1
+    [[ "$n" -eq 0 ]] || echo "$p"
+  done
+}
+
+# Prints which proxy the preview runs, or nothing.
+preview_proxy() {
+  local p n
+  for p in "${PREVIEWABLE[@]}"; do
+    n=$(replicas "$(app_of "$p")-preview") || exit 1
+    [[ "$n" -eq 0 ]] || echo "$p"
+  done
 }
 
 node_ip() {
@@ -94,8 +121,15 @@ EOF
 }
 
 require_certs() {
-  local f
+  local f cert key
   for f in "${CERTS[@]}"; do [[ -f "$f" ]] || die "Missing $f"; done
+  # HAProxy accepts a key that does not match its certificate, and then fails
+  # every connection
+  for f in certs/*.fullchain.pem; do
+    cert=$(openssl x509 -in "$f" -noout -pubkey) || die "Cannot read $f"
+    key=$(openssl pkey -in "${f/fullchain/privkey}" -pubout) || die "Cannot read ${f/fullchain/privkey}"
+    [[ "$cert" == "$key" ]] || die "${f/fullchain/privkey} does not belong to $f"
+  done
 }
 
 # switch_live <from> <to>: stops one proxy and starts the other. Goes back to
@@ -156,16 +190,51 @@ EOF
   cleanup_check
 }
 
-# --- envoy resources ---------------------------------------------------------
+# --- envoy, traefik and haproxy resources ------------------------------------
 
-# render_config <port offset>
+# render_config <file> <port offset>
 render_config() {
-  awk -v off="$1" '
-    /port_value: [0-9]+ # listen$/ {
+  awk -v off="$2" '
+    /[0-9]+ # listen$/ {
       match($0, /[0-9]+ # listen$/)
       print substr($0, 1, RSTART - 1) (substr($0, RSTART) + off); next
     }
-    { print }' envoy/envoy.yaml
+    { print }' "$1"
+}
+
+# HAProxy needs no "# listen" marker: the port is on the "bind" line.
+# render_haproxy <port offset>
+render_haproxy() {
+  awk -v off="$1" '
+    /^ *bind / && match($0, /:[0-9]+/) {
+      $0 = substr($0, 1, RSTART) (substr($0, RSTART + 1, RLENGTH - 1) + off) substr($0, RSTART + RLENGTH)
+    }
+    { print }' haproxy/haproxy.cfg
+}
+
+# Prints the whole config of a proxy, to detect changes.
+# config_text <proxy> <port offset>
+config_text() {
+  case "$1" in
+    envoy)
+      render_config envoy/envoy.yaml "$2" ;;
+    traefik)
+      render_config traefik/traefik.yaml "$2"
+      render_config traefik/dynamic.yaml "$2"
+      cat traefik/errorpage/.traefik.yml traefik/errorpage/errorpage.go ;;
+    haproxy)
+      render_haproxy "$2"
+      cat haproxy/certs.list haproxy/error.html ;;
+  esac
+}
+
+# listen_ports <proxy> <port offset>
+listen_ports() {
+  case "$1" in
+    envoy)   grep -oE '[0-9]+ # listen$' envoy/envoy.yaml ;;
+    traefik) grep -oE '[0-9]+ # listen$' traefik/traefik.yaml ;;
+    haproxy) sed -nE 's/^ *bind [^ ]*:([0-9]+).*/\1/p' haproxy/haproxy.cfg ;;
+  esac | awk -v off="$2" '{print $1 + off}'
 }
 
 # apply_secret <app>
@@ -177,18 +246,81 @@ apply_secret() {
     | k apply --server-side --force-conflicts -f - >/dev/null
 }
 
-# apply_config <app> <port offset>
+# apply_config <proxy> <app> <port offset>
 apply_config() {
-  render_config "$2" \
-    | k create configmap "$1-config" --from-file=envoy.yaml=/dev/stdin --dry-run=client -o yaml \
-    | k apply -f - >/dev/null
+  local dir manifest
+  dir=$(mktemp -d)
+  case "$1" in
+    envoy)
+      render_config envoy/envoy.yaml "$3" > "$dir/envoy.yaml" ;;
+    traefik)
+      render_config traefik/traefik.yaml "$3" > "$dir/traefik.yaml"
+      render_config traefik/dynamic.yaml "$3" > "$dir/dynamic.yaml"
+      cp traefik/errorpage/.traefik.yml "$dir/plugin.yml"
+      cp traefik/errorpage/errorpage.go "$dir/errorpage.go" ;;
+    haproxy)
+      render_haproxy "$3" > "$dir/haproxy.cfg"
+      cp haproxy/certs.list haproxy/error.html "$dir/" ;;
+  esac
+  manifest=$(k create configmap "$2-config" --from-file="$dir" --dry-run=client -o yaml)
+  rm -rf "$dir"
+  k apply -f - <<<"$manifest" >/dev/null
 }
 
-# pod_spec <app> <extra args, as JSON array items> <extra container fields>
-pod_spec() {
+# envoy_container <extra args, as JSON array items>
+envoy_container() {
   cat <<EOF
-hostNetwork: true
-dnsPolicy: ClusterFirstWithHostNet
+- name: envoy
+  image: $ENVOY_IMAGE
+  imagePullPolicy: IfNotPresent
+  command: ["/usr/local/bin/envoy"]
+  # Hot restart uses a socket in the host network namespace, which would stop the
+  # preview and the live Envoy from running at the same time.
+  args: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "2", "--disable-hot-restart"$1]
+  volumeMounts:
+  - {name: config, mountPath: /etc/envoy/envoy.yaml, subPath: envoy.yaml, readOnly: true}
+  - {name: certs, mountPath: /etc/envoy/certs, readOnly: true}
+EOF
+}
+
+# Prints the container without its command, which the caller adds.
+traefik_container() {
+  cat <<EOF
+- name: traefik
+  image: $TRAEFIK_IMAGE
+  imagePullPolicy: IfNotPresent
+  volumeMounts:
+  - {name: config, mountPath: /etc/traefik/traefik.yaml, subPath: traefik.yaml, readOnly: true}
+  - {name: config, mountPath: /etc/traefik/dynamic.yaml, subPath: dynamic.yaml, readOnly: true}
+  - {name: config, mountPath: /plugins-local/src/local/errorpage/.traefik.yml, subPath: plugin.yml, readOnly: true}
+  - {name: config, mountPath: /plugins-local/src/local/errorpage/errorpage.go, subPath: errorpage.go, readOnly: true}
+  - {name: certs, mountPath: /etc/traefik/certs, readOnly: true}
+EOF
+}
+
+# haproxy_container <extra args, as JSON array items>
+haproxy_container() {
+  cat <<EOF
+- name: haproxy
+  image: $HAPROXY_IMAGE
+  imagePullPolicy: IfNotPresent
+  command: [haproxy, -db, -f, /etc/haproxy/haproxy.cfg$1]
+  volumeMounts:
+  - {name: config, mountPath: /etc/haproxy/haproxy.cfg, subPath: haproxy.cfg, readOnly: true}
+  - {name: config, mountPath: /etc/haproxy/certs.list, subPath: certs.list, readOnly: true}
+  - {name: config, mountPath: /etc/haproxy/error.html, subPath: error.html, readOnly: true}
+  - {name: certs, mountPath: /etc/haproxy/certs, readOnly: true}
+EOF
+}
+
+# Prints a pod spec; the container (stdin) gets the shared security settings.
+# pod_spec <app> <host network: true|false>
+pod_spec() {
+  local dns=ClusterFirst
+  [[ "$2" == false ]] || dns=ClusterFirstWithHostNet
+  cat <<EOF
+hostNetwork: $2
+dnsPolicy: $dns
 automountServiceAccountToken: false
 terminationGracePeriodSeconds: 10
 nodeSelector:
@@ -199,14 +331,15 @@ securityContext:
   runAsUser: 0
   runAsGroup: 0
   seccompProfile: {type: RuntimeDefault}
+volumes:
+- name: config
+  configMap: {name: $1-config}
+- name: certs
+  secret: {secretName: $1-tls, defaultMode: 0400}
 containers:
-- name: envoy
-  image: $ENVOY_IMAGE
-  imagePullPolicy: IfNotPresent
-  command: ["/usr/local/bin/envoy"]
-  # Hot restart uses a socket in the host network namespace, which would stop the
-  # preview and the live Envoy from running at the same time.
-  args: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "2", "--disable-hot-restart"$2]
+EOF
+  cat
+  cat <<EOF
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
@@ -216,48 +349,55 @@ containers:
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}
-  volumeMounts:
-  - {name: config, mountPath: /etc/envoy/envoy.yaml, subPath: envoy.yaml, readOnly: true}
-  - {name: certs, mountPath: /etc/envoy/certs, readOnly: true}
-$3
-volumes:
-- name: config
-  configMap: {name: $1-config}
-- name: certs
-  secret: {secretName: $1-tls, defaultMode: 0400}
 EOF
 }
 
-# Uses its own copy of the config and certificates, so a rejected config never
-# replaces the one a running proxy would restart with.
-# check_envoy <port offset>
-check_envoy() {
-  info "Checking the Envoy config on $WORKER_NODE..."
+# The checks use their own copy of the config and certificates, so a rejected
+# config never replaces the one a running proxy would restart with.
+# check_config <proxy> <port offset>
+check_config() {
+  info "Checking the $1 config on $WORKER_NODE..."
   cleanup_check
   apply_secret "$CHECK"
-  apply_config "$CHECK" "$1"
-  pod_spec "$CHECK" ', "--mode", "validate"' "" | run_check
+  case "$1" in
+    envoy)
+      apply_config envoy "$CHECK" "$2"
+      envoy_container ', "--mode", "validate"' | pod_spec "$CHECK" true | run_check ;;
+    haproxy)
+      apply_config haproxy "$CHECK" "$2"
+      haproxy_container ', -c' | pod_spec "$CHECK" true | run_check ;;
+    traefik)
+      # Traefik has no validate mode and keeps running with a broken config, so
+      # start it outside the host network and look for errors.
+      apply_config traefik "$CHECK" 0
+      {
+        traefik_container
+        cat <<'EOF'
+  command:
+  - sh
+  - -c
+  - |
+    traefik --configFile=/etc/traefik/traefik.yaml >/dev/shm/log 2>&1 &
+    for i in $(seq 30); do
+      sleep 1
+      wget -qO- http://127.0.0.1:9901/api/http/routers/unknown-host@file 2>/dev/null \
+        | grep -q '"status":"enabled"' && ready=1 && break
+      kill -0 $! 2>/dev/null || break
+    done
+    sleep 1
+    errors=$(grep -vE '"level":"(warn|info|debug)"' /dev/shm/log)
+    [ -z "$errors" ] || { echo "$errors"; exit 1; }
+    [ -n "$ready" ] || { echo "Traefik did not load dynamic.yaml"; exit 1; }
+EOF
+      } | pod_spec "$CHECK" false | run_check ;;
+  esac
 }
 
-# apply_envoy <app> <port offset> <replicas>
-apply_envoy() {
-  local app=$1 offset=$2 count=$3 hash ports="" probes p
+# apply_proxy <proxy, not nginx> <app> <port offset> <replicas>
+apply_proxy() {
+  local proxy=$1 app=$2 offset=$3 count=$4 hash p
   # Restarts the pod when the config or certificates change
-  hash=$({ render_config "$offset"; cat "${CERTS[@]}"; } | sha256sum | cut -c1-16)
-  # Declaring the ports lets the scheduler refuse a second pod that needs them
-  while read -r p; do ports+="  - {containerPort: $p, protocol: TCP}"$'\n'; done \
-    < <(awk '/port_value: [0-9]+ # listen$/ {print $2}' envoy/envoy.yaml \
-        | awk -v off="$offset" '{print $1 + off}')
-  probes="  ports:
-$ports  readinessProbe:
-    tcpSocket: {port: $((443 + offset))}
-    periodSeconds: 5
-    timeoutSeconds: 5
-  livenessProbe:
-    tcpSocket: {port: $((443 + offset))}
-    initialDelaySeconds: 10
-    periodSeconds: 30
-    timeoutSeconds: 5"
+  hash=$({ config_text "$proxy" "$offset"; cat "${CERTS[@]}"; } | sha256sum | cut -c1-16)
   {
     cat <<EOF
 apiVersion: apps/v1
@@ -276,7 +416,30 @@ spec:
       annotations: {config-hash: "$hash"}
     spec:
 EOF
-    pod_spec "$app" "" "$probes" | indent 6
+    {
+      case "$proxy" in
+        envoy)   envoy_container "" ;;
+        haproxy) haproxy_container "" ;;
+        traefik) traefik_container
+                 echo '  command: [traefik, --configFile=/etc/traefik/traefik.yaml]' ;;
+      esac
+      # Declaring the ports lets the scheduler refuse a second pod that needs them
+      echo "  ports:"
+      for p in $(listen_ports "$proxy" "$offset"); do
+        echo "  - {containerPort: $p, protocol: TCP}"
+      done
+      cat <<EOF
+  readinessProbe:
+    tcpSocket: {port: $((443 + offset))}
+    periodSeconds: 5
+    timeoutSeconds: 5
+  livenessProbe:
+    tcpSocket: {port: $((443 + offset))}
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+EOF
+    } | pod_spec "$app" true | indent 6
   } | k apply -f - >/dev/null
 }
 
@@ -382,45 +545,67 @@ EOF
 # --- commands ----------------------------------------------------------------
 
 cmd_status() {
-  local n e p
-  n=$(replicas "$NGINX"); e=$(replicas "$ENVOY"); p=$(replicas "$PREVIEW")
-  if   [[ "$n" -gt 0 && "$e" -gt 0 ]]; then warn "Both proxies are scaled up; run '$0 nginx' or '$0 envoy'"
-  elif [[ "$e" -gt 0 ]]; then echo "Live: envoy"
-  elif [[ "$n" -gt 0 ]]; then echo "Live: nginx"
-  else warn "Neither proxy is running"; fi
-  if [[ "$p" -gt 0 ]]; then echo "Preview: https on $(node_ip):$((443 + PREVIEW_OFFSET))"; fi
-  k get pods -l "app in ($NGINX,$ENVOY,$PREVIEW)" -o wide
+  local live preview apps
+  live=$(live_proxies)
+  preview=$(preview_proxy)
+  case "$live" in
+    "")      warn "No proxy is running" ;;
+    *$'\n'*) warn "More than one proxy is scaled up: ${live//$'\n'/, }. Run '$0 <proxy>' to pick one" ;;
+    *)       echo "Live: $live" ;;
+  esac
+  if [[ -n "$preview" ]]; then echo "Preview: $preview, https on $(node_ip):$((443 + PREVIEW_OFFSET))"; fi
+  apps=$(printf ',%s-reverse-proxy' "${PROXIES[@]}")$(printf ',%s-reverse-proxy-preview' "${PREVIEWABLE[@]}")
+  k get pods -o wide -l "app in (${apps#,})"
 }
 
+# cmd_preview <proxy, not nginx>
 cmd_preview() {
+  local app other
+  case "${1:-}" in
+    envoy|traefik|haproxy) ;;
+    *) die "Choose what to preview: $0 preview <envoy|traefik|haproxy>" ;;
+  esac
+  app="$(app_of "$1")-preview"
   require_certs
-  check_envoy "$PREVIEW_OFFSET"
-  apply_secret "$PREVIEW"
-  apply_config "$PREVIEW" "$PREVIEW_OFFSET"
-  apply_envoy "$PREVIEW" "$PREVIEW_OFFSET" 1
-  k rollout status "deployment/$PREVIEW" --timeout=90s
-  info "Preview is running. Compare it with the live proxy: $0 compare"
+  check_config "$1" "$PREVIEW_OFFSET"
+  # Previews all use the same ports, so remove any other one
+  for other in "${PREVIEWABLE[@]}"; do
+    [[ "$other" == "$1" ]] || remove_preview "$other" >/dev/null
+  done
+  apply_secret "$app"
+  apply_config "$1" "$app" "$PREVIEW_OFFSET"
+  apply_proxy "$1" "$app" "$PREVIEW_OFFSET" 1
+  k rollout status "deployment/$app" --timeout=90s
+  info "The $1 preview is running. Compare it with the live proxy: $0 compare"
   info "Or try one service:"
   info "  curl -k --connect-to ::$(node_ip):$((443 + PREVIEW_OFFSET)) https://finance.bhenning.com/"
 }
 
+# remove_preview <proxy, not nginx>
+remove_preview() {
+  local app
+  app="$(app_of "$1")-preview"
+  k delete deployment "$app" --ignore-not-found \
+    && k delete configmap "$app-config" --ignore-not-found \
+    && k delete secret "$app-tls" --ignore-not-found
+}
+
 cmd_preview_stop() {
-  k delete deployment "$PREVIEW" --ignore-not-found \
-    && k delete configmap "$PREVIEW-config" --ignore-not-found \
-    && k delete secret "$PREVIEW-tls" --ignore-not-found
+  local p
+  for p in "${PREVIEWABLE[@]}"; do remove_preview "$p" || return 1; done
 }
 
 # Removes the preview after a successful switch. The switch itself is already
 # done, so a problem here is only a warning.
 retire_preview() {
-  [[ -n "$(k get deployment "$PREVIEW" --ignore-not-found -o name)" ]] || return 0
+  [[ -n "$(preview_proxy)" ]] || return 0
   info "Removing the preview..."
   cmd_preview_stop >/dev/null || warn "Could not remove the preview. Try: $0 preview-stop"
 }
 
 cmd_compare() {
   local ip tmp host live preview rc=0
-  [[ "$(replicas "$PREVIEW")" -gt 0 ]] || die "The preview is not running. Start it with: $0 preview"
+  [[ -n "$(preview_proxy)" ]] || die "The preview is not running. Start it with: $0 preview <envoy|traefik|haproxy>"
   ip=$(node_ip)
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064
@@ -444,8 +629,8 @@ cmd_compare() {
     live=$(<"$tmp/$host.live"); preview=$(<"$tmp/$host.preview")
     color="" note=""
     case "$live $preview" in
-      # An unreachable backend is 502 from nginx and 503 from Envoy
-      "502 503"|"503 502"|"502 502"|"503 503")
+      # An unreachable backend is 502, 503 or 504, depending on the proxy
+      50[234]" "50[234])
         color=$yellow note="  backend down" down=$((down + 1)) ;;
       "000 000")
         color=$red note="  <-- no answer from either" differ=$((differ + 1)) rc=1 ;;
@@ -462,58 +647,55 @@ cmd_compare() {
   return "$rc"
 }
 
-cmd_envoy() {
-  local envoy_live nginx_live
-  envoy_live=$(replicas "$ENVOY"); nginx_live=$(replicas "$NGINX")
-  require_certs
-  check_envoy 0
-  apply_secret "$ENVOY"
-  apply_config "$ENVOY" 0
-  if [[ "$envoy_live" -eq 0 && "$nginx_live" -gt 0 ]]; then
-    apply_envoy "$ENVOY" 0 0
-    switch_live "$NGINX" "$ENVOY"
-  else
-    [[ "$nginx_live" -eq 0 ]] || stop_app "$NGINX"
-    apply_envoy "$ENVOY" 0 1
-    k rollout status "deployment/$ENVOY" --timeout=90s \
-      || die "Envoy did not become ready. To use nginx instead: $0 nginx"
-  fi
-  point_service "$ENVOY"
-  retire_preview
-  info "Envoy is live. To go back: $0 nginx"
+# deploy <proxy> <replicas> <nginx image>
+deploy() {
+  if [[ "$1" == nginx ]]; then apply_nginx "$3" "$2"
+  else apply_proxy "$1" "$(app_of "$1")" 0 "$2"; fi
 }
 
-cmd_nginx() {
-  local envoy_live nginx_live image
-  envoy_live=$(replicas "$ENVOY"); nginx_live=$(replicas "$NGINX")
+# make_live <proxy>
+make_live() {
+  local proxy=$1 app image="" others previous p
+  app=$(app_of "$proxy")
+  others=$(live_proxies "$proxy")
+  previous=${others%%$'\n'*}
   require_certs
-  image=$(nginx_image)
-  ensure_nginx_image "$image"
-  check_nginx "$image"
-  if [[ "$nginx_live" -eq 0 && "$envoy_live" -gt 0 ]]; then
-    apply_nginx "$image" 0
-    switch_live "$ENVOY" "$NGINX"
+  if [[ "$proxy" == nginx ]]; then
+    image=$(nginx_image)
+    ensure_nginx_image "$image"
+    check_nginx "$image"
   else
-    [[ "$envoy_live" -eq 0 ]] || stop_app "$ENVOY"
-    apply_nginx "$image" 1
-    k rollout status "deployment/$NGINX" --timeout=90s \
-      || die "nginx did not become ready. To use Envoy instead: $0 envoy"
+    check_config "$proxy" 0
+    apply_secret "$app"
+    apply_config "$proxy" "$app" 0
   fi
-  point_service "$NGINX"
+  if [[ -n "$previous" && "$(replicas "$app")" -eq 0 ]]; then
+    for p in $others; do [[ "$p" == "$previous" ]] || stop_app "$(app_of "$p")"; done
+    deploy "$proxy" 0 "$image"
+    switch_live "$(app_of "$previous")" "$app"
+  else
+    for p in $others; do stop_app "$(app_of "$p")"; done
+    deploy "$proxy" 1 "$image"
+    k rollout status "deployment/$app" --timeout=90s \
+      || die "$proxy did not become ready. To use another proxy, run $0 with its name"
+  fi
+  point_service "$app"
   retire_preview
-  info "nginx is live. To switch: $0 envoy"
+  info "$proxy is live.${previous:+ To go back: $0 $previous}"
 }
 
 # --- main --------------------------------------------------------------------
 
-command -v kubectl >/dev/null || die "'kubectl' is required but not found in PATH"
+for tool in kubectl openssl; do
+  command -v "$tool" >/dev/null || die "'$tool' is required but not found in PATH"
+done
 
 case "${1:-}" in
   status)       cmd_status ;;
-  preview)      cmd_preview ;;
+  preview)      cmd_preview "${2:-}" ;;
   preview-stop) cmd_preview_stop ;;
   compare)      cmd_compare ;;
-  envoy)        cmd_envoy ;;
-  nginx)        cmd_nginx ;;
+  nginx|envoy|traefik|haproxy)
+                make_live "$1" ;;
   *)            usage; exit 1 ;;
 esac

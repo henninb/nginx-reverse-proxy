@@ -1,0 +1,516 @@
+# Traefik equivalent of nginx/nginx.conf: routes, services and certificates.
+# Ports and timeouts for clients are in traefik.yaml. Deployed by ./proxy-toggle.sh.
+#
+# Every HTTP request first passes one of the four entry routers, then the router
+# of its service. When routers overlap, the highest priority wins.
+
+tls:
+  stores:
+    default:
+      # Used for clients that send no SNI or an unknown name
+      defaultCertificate: &bhenning_cert
+        certFile: /etc/traefik/certs/bhenning.fullchain.pem
+        keyFile: /etc/traefik/certs/bhenning.privkey.pem
+  certificates: # selected by SNI
+  - *bhenning_cert
+  - certFile: /etc/traefik/certs/brianhenning.fullchain.pem
+    keyFile: /etc/traefik/certs/brianhenning.privkey.pem
+  options:
+    default: &tls_options
+      minVersion: VersionTLS12
+      cipherSuites: # TLS 1.2 only; TLS 1.3 suites are fixed
+      - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+      - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+      - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+      - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    http1:
+      <<: *tls_options
+      alpnProtocols: [http/1.1]
+
+http:
+  routers:
+    # Entry routers. Browsers get the error page; other clients get plain text.
+    # Proxmox and switch0 are HTTP/1.1 only (nginx: http2 off).
+    http1-browser:
+      entryPoints: [https]
+      rule: (Host(`proxmox.bhenning.com`) || Host(`proxmox.brianhenning.com`) || Host(`switch0.bhenning.com`) || Host(`switch0.brianhenning.com`)) && HeaderRegexp(`Accept`, `text/html`)
+      priority: 40
+      middlewares: [error-pages]
+      tls: {options: http1}
+    http1:
+      entryPoints: [https]
+      rule: Host(`proxmox.bhenning.com`) || Host(`proxmox.brianhenning.com`) || Host(`switch0.bhenning.com`) || Host(`switch0.brianhenning.com`)
+      priority: 30
+      tls: {options: http1}
+    browser:
+      entryPoints: [https]
+      rule: HeaderRegexp(`Accept`, `text/html`)
+      priority: 20
+      middlewares: [error-pages]
+      tls: {}
+    other:
+      entryPoints: [https]
+      rule: PathPrefix(`/`)
+      priority: 10
+      tls: {}
+
+    # Services
+    pfsense:
+      parentRefs: [browser, other]
+      rule: Host(`pfsense.bhenning.com`) || Host(`pfsense.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: pfsense
+    # Next.js APIs served by Vercel; must come before the general /api/ route
+    vercel-api:
+      parentRefs: [browser, other]
+      rule: (Host(`vercel.bhenning.com`) || Host(`vercel.brianhenning.com`)) && PathRegexp(`^/api/(nhl|nba|nfl|mlb|celsius|fahrenheit|lead|player-ads|player-analytics|player-heartbeat|player-metadata|weather|uuid|human|categorize|geocode|planets)(/.*)?$`)
+      priority: 30
+      middlewares: [security-headers, vercel-host]
+      service: vercel
+    vercel-graphql:
+      parentRefs: [browser, other]
+      rule: (Host(`vercel.bhenning.com`) || Host(`vercel.brianhenning.com`)) && PathPrefix(`/api/graphql`)
+      priority: 20
+      middlewares: [security-headers, graphql-path]
+      service: finance
+    vercel-finance:
+      parentRefs: [browser, other]
+      rule: (Host(`vercel.bhenning.com`) || Host(`vercel.brianhenning.com`)) && (PathPrefix(`/graphql`) || PathPrefix(`/api/`) || Path(`/api`))
+      priority: 15
+      middlewares: [security-headers, api-slash]
+      service: finance
+    vercel:
+      parentRefs: [browser, other]
+      rule: Host(`vercel.bhenning.com`) || Host(`vercel.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers, vercel-host]
+      service: vercel
+    # Goes through the Cloudflare edge so HUMAN bot protection on vercel.bhenning.com fires
+    bookkeeper:
+      parentRefs: [browser, other]
+      rule: Host(`bookkeeper.bhenning.com`) || Host(`bookkeeper.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers, bookkeeper-host]
+      service: bookkeeper
+    netlify-graphql:
+      parentRefs: [browser, other]
+      rule: (Host(`netlify.bhenning.com`) || Host(`netlify.brianhenning.com`)) && PathPrefix(`/api/graphql`)
+      priority: 20
+      middlewares: [security-headers, graphql-path]
+      service: finance
+    netlify-finance:
+      parentRefs: [browser, other]
+      rule: (Host(`netlify.bhenning.com`) || Host(`netlify.brianhenning.com`)) && (PathPrefix(`/graphql`) || PathPrefix(`/api/`) || Path(`/api`))
+      priority: 15
+      middlewares: [security-headers, api-slash]
+      service: finance
+    netlify:
+      parentRefs: [browser, other]
+      rule: Host(`netlify.bhenning.com`) || Host(`netlify.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers, vercel-host]
+      service: vercel
+    # Block sensitive endpoints from external access
+    finance-blocked:
+      parentRefs: [browser, other]
+      rule: (Host(`finance.bhenning.com`) || Host(`finance.brianhenning.com`)) && PathRegexp(`(?i)^(/|%2F)+(actuator|performance|graphiql)`)
+      priority: 20
+      middlewares: [security-headers, forbidden]
+      service: error-pages
+    finance:
+      parentRefs: [browser, other]
+      rule: Host(`finance.bhenning.com`) || Host(`finance.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: finance
+    influxdb:
+      parentRefs: [browser, other]
+      rule: Host(`influxdb.bhenning.com`) || Host(`influxdb.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: influxdb
+    forgejo:
+      parentRefs: [browser, other]
+      rule: Host(`forgejo.bhenning.com`) || Host(`forgejo.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: forgejo
+      respondingTimeouts: {readTimeout: 0s} # large uploads
+    ddwrt:
+      parentRefs: [browser, other]
+      rule: Host(`ddwrt.bhenning.com`) || Host(`ddwrt.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: ddwrt
+    jellyfin:
+      parentRefs: [browser, other]
+      rule: Host(`jellyfin.bhenning.com`) || Host(`jellyfin.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: jellyfin
+    # Only X-Frame-Options is set here, so the console iframe works (as in nginx)
+    proxmox:
+      parentRefs: [http1-browser, http1]
+      rule: Host(`proxmox.bhenning.com`) || Host(`proxmox.brianhenning.com`)
+      priority: 10
+      middlewares: [console-iframe]
+      service: proxmox
+      respondingTimeouts: {readTimeout: 0s} # large uploads
+    switch0:
+      parentRefs: [http1-browser, http1]
+      rule: Host(`switch0.bhenning.com`) || Host(`switch0.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: switch0
+    switch1:
+      parentRefs: [browser, other]
+      rule: Host(`switch1.bhenning.com`) || Host(`switch1.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: switch1
+    frigate:
+      parentRefs: [browser, other]
+      rule: Host(`frigate.bhenning.com`) || Host(`frigate.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: frigate
+    calendar:
+      parentRefs: [browser, other]
+      rule: Host(`calendar.bhenning.com`) || Host(`calendar.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: calendar
+    ecobee:
+      parentRefs: [browser, other]
+      rule: Host(`ecobee.bhenning.com`) || Host(`ecobee.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: ecobee
+    hdhomerun:
+      parentRefs: [browser, other]
+      rule: Host(`hdhomerun.bhenning.com`) || Host(`hdhomerun.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: hdhomerun
+    keylight:
+      parentRefs: [browser, other]
+      rule: Host(`keylight.bhenning.com`) || Host(`keylight.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: keylight
+    immich:
+      parentRefs: [browser, other]
+      rule: Host(`immich.bhenning.com`) || Host(`immich.brianhenning.com`)
+      priority: 10
+      middlewares: [security-headers]
+      service: immich
+      respondingTimeouts: {readTimeout: 0s} # large uploads
+    unknown-host:
+      parentRefs: [browser, other]
+      rule: PathPrefix(`/`)
+      priority: 1
+      middlewares: [security-headers, not-found]
+      service: error-pages
+
+    # Serves the error pages to Traefik itself
+    error-pages:
+      entryPoints: [error-pages]
+      rule: PathRegexp(`^/[45][0-9][0-9]$`)
+      middlewares: [security-headers, error-page-html]
+      service: noop@internal
+      observability: {accessLogs: false}
+
+  middlewares:
+    security-headers:
+      headers:
+        customResponseHeaders:
+          X-Frame-Options: DENY
+          X-Content-Type-Options: nosniff
+          Referrer-Policy: strict-origin-when-cross-origin
+          Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+    console-iframe:
+      headers:
+        customResponseHeaders:
+          X-Frame-Options: SAMEORIGIN
+    vercel-host:
+      headers:
+        customRequestHeaders:
+          Host: nextjs-website-alpha-weld.vercel.app
+    bookkeeper-host:
+      headers:
+        customRequestHeaders:
+          Host: vercel.bhenning.com
+    graphql-path:
+      replacePathRegex:
+        regex: ^/api/graphql(.*)
+        replacement: /graphql$1
+    api-slash:
+      redirectRegex:
+        regex: ^(https://[^/]+/api)(\?.*)?$
+        replacement: ${1}/${2}
+        permanent: true
+    forbidden:
+      replacePath: {path: /403}
+    not-found:
+      replacePath: {path: /404}
+    # Traefik cannot tell its own errors from a service's, so this also replaces
+    # 502, 503 and 504 pages sent by a service.
+    error-pages:
+      errors:
+        status: ["502-504"]
+        service: error-pages
+        query: /{status}
+        errorRequestHeaders: [Accept]
+    error-page-html:
+      plugin:
+        errorpage:
+          default: This service is not responding right now. It may be restarting or switched off.
+          messages:
+            "403": Access to this page is not allowed.
+            "404": There is no service at this address.
+          html: |
+            <!doctype html>
+            <html lang="en">
+            <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Error $status</title>
+            <style>
+            :root { color-scheme: light dark; --bg: #f5f6f8; --fg: #1c2430; --muted: #5b6675; --line: #d5dae1; --accent: #2f5fa8; }
+            @media (prefers-color-scheme: dark) { :root { --bg: #14181f; --fg: #e8ebf0; --muted: #9aa5b4; --line: #303845; --accent: #86aee8; } }
+            body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 1rem/1.6 system-ui, sans-serif; }
+            main { max-width: 30rem; padding: 2rem; }
+            h1 { margin: 0 0 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); font-size: 3.5rem; font-weight: 600; line-height: 1; }
+            p { margin: 0 0 1.5rem; color: var(--muted); font-size: 1.125rem; }
+            a { color: var(--accent); }
+            </style>
+            </head>
+            <body>
+            <main>
+            <h1>$status</h1>
+            <p>$message</p>
+            <a href="">Try again</a>
+            </main>
+            </body>
+            </html>
+
+  # Connections to the services
+  serversTransports:
+    lan:
+      insecureSkipVerify: true # self-signed certificates (as in nginx)
+      disableHTTP2: true
+      forwardingTimeouts: &timeouts
+        dialTimeout: 60s
+        responseHeaderTimeout: 60s
+        # Drop idle connections before the services do, to avoid reusing a closed one
+        idleConnTimeout: 3s
+    pfsense:
+      serverName: pfsense
+      insecureSkipVerify: true
+      disableHTTP2: true
+      forwardingTimeouts: *timeouts
+    proxmox:
+      serverName: proxmox.bhenning.com
+      insecureSkipVerify: true
+      disableHTTP2: true
+      forwardingTimeouts:
+        <<: *timeouts
+        responseHeaderTimeout: 0s # no limit
+    frigate:
+      serverName: frigate
+      insecureSkipVerify: true
+      disableHTTP2: true
+      forwardingTimeouts:
+        <<: *timeouts
+        responseHeaderTimeout: 3600s
+    immich:
+      disableHTTP2: true
+      forwardingTimeouts:
+        <<: *timeouts
+        responseHeaderTimeout: 600s
+    # Public services: certificates are verified
+    vercel:
+      serverName: nextjs-website-alpha-weld.vercel.app
+      disableHTTP2: true
+      forwardingTimeouts: *timeouts
+    bookkeeper:
+      serverName: vercel.bhenning.com
+      disableHTTP2: true
+      forwardingTimeouts: *timeouts
+
+  services:
+    error-pages:
+      loadBalancer:
+        passHostHeader: false
+        servers:
+        - url: http://127.0.0.1:9902 # listen
+    pfsense:
+      loadBalancer:
+        serversTransport: pfsense
+        servers:
+        - url: https://192.168.10.1:8006
+    finance:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: https://192.168.10.10:8443
+    ddwrt:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: https://192.168.10.2:443
+    proxmox:
+      loadBalancer:
+        serversTransport: proxmox
+        servers:
+        - url: https://192.168.10.5:8006
+    frigate:
+      loadBalancer:
+        serversTransport: frigate
+        servers:
+        - url: https://192.168.7.175:8971
+    vercel:
+      loadBalancer:
+        serversTransport: vercel
+        servers:
+        - url: https://nextjs-website-alpha-weld.vercel.app
+    # Cloudflare's own name for vercel.bhenning.com. The name itself does not work here:
+    # local DNS resolves it back to this proxy.
+    bookkeeper:
+      loadBalancer:
+        serversTransport: bookkeeper
+        servers:
+        - url: https://vercel.bhenning.com.cdn.cloudflare.net
+    forgejo:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.10.10:80
+    influxdb:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.10.10:8086
+    switch0:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.10.30:80
+    switch1:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.10.31:80
+    jellyfin:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.7.175:8096
+    hdhomerun:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.10.60:80
+    keylight:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://192.168.4.23:9123
+    immich:
+      loadBalancer:
+        serversTransport: immich
+        servers:
+        - url: http://192.168.10.10:2283
+    calendar:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://calendar-app.default.svc.cluster.local.:8000
+    ecobee:
+      loadBalancer:
+        serversTransport: lan
+        servers:
+        - url: http://ecobee-manager.default.svc.cluster.local.:8080
+
+tcp:
+  serversTransports:
+    stream:
+      dialTimeout: 5s
+
+  routers:
+    forgejo-ssh:
+      entryPoints: [forgejo-ssh]
+      rule: HostSNI(`*`)
+      service: forgejo-ssh
+    postgresql:
+      entryPoints: [postgresql]
+      rule: HostSNI(`*`)
+      service: postgresql
+    printer:
+      entryPoints: [printer]
+      rule: HostSNI(`*`)
+      service: printer
+    hdhomerun-stream:
+      entryPoints: [hdhomerun-stream]
+      rule: HostSNI(`*`)
+      service: hdhomerun-stream
+      tls: {}
+    tapo-camera-office:
+      entryPoints: [tapo-camera-office]
+      rule: HostSNI(`*`)
+      service: tapo-camera-office
+    tapo-camera-east:
+      entryPoints: [tapo-camera-east]
+      rule: HostSNI(`*`)
+      service: tapo-camera-east
+    tapo-camera-west:
+      entryPoints: [tapo-camera-west]
+      rule: HostSNI(`*`)
+      service: tapo-camera-west
+    kasa-frontdoor:
+      entryPoints: [kasa-frontdoor]
+      rule: HostSNI(`*`)
+      service: kasa-frontdoor
+
+  services:
+    forgejo-ssh:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.10.10:2222
+    postgresql:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.10.10:5432
+    printer:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.4.22:9100
+    hdhomerun-stream:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.10.60:5004
+    tapo-camera-office:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.7.247:554
+    tapo-camera-east:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.7.219:554
+    tapo-camera-west:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.7.224:554
+    kasa-frontdoor:
+      loadBalancer:
+        serversTransport: stream
+        servers:
+        - address: 192.168.4.29:19443

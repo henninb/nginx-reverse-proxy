@@ -2,7 +2,8 @@
 
 Nginx reverse proxy that terminates TLS for `*.bhenning.com` and `*.brianhenning.com` and routes
 traffic to internal services. It runs on Kubernetes with `hostNetwork: true`, binding directly to
-port 443 on the node. The live proxy can be switched between nginx and [Envoy](#switch-between-nginx-and-envoy).
+port 443 on the node. The live proxy can be [switched](#switch-between-proxies) between nginx, Envoy, Traefik
+and HAProxy.
 
 - TLS termination, with the certificate selected by SNI
 - HTTP reverse proxying, plus TCP stream proxying
@@ -10,8 +11,8 @@ port 443 on the node. The live proxy can be switched between nginx and [Envoy](#
 
 ## Prerequisites
 
-- `docker` or `podman`
-- `kubectl` configured for the cluster, and SSH access to `debian-k8s-worker-01` (Kubernetes only)
+- For nginx only: `docker` or `podman`, and SSH access to `debian-k8s-worker-01`
+- `kubectl` configured for the cluster, and `openssl`
 - Certificate files in `certs/` (ignored by git):
   - `bhenning.fullchain.pem`, `bhenning.privkey.pem`
   - `brianhenning.fullchain.pem`, `brianhenning.privkey.pem`
@@ -25,7 +26,7 @@ port 443 on the node. The live proxy can be switched between nginx and [Envoy](#
 This deploys the nginx config in this repository and makes nginx live. It builds the image with the
 config and certificates baked in, copies it to the node over SSH, and checks the config there before
 touching live traffic. If nothing changed since the last build, the build is skipped. No registry is
-needed. To run Envoy instead, see [below](#switch-between-nginx-and-envoy).
+needed. To run another proxy instead, see [below](#switch-between-proxies).
 
 | Setting | Value |
 |---|---|
@@ -57,53 +58,85 @@ block when no `default_server` is set.
 kubectl delete deployment,service nginx-reverse-proxy
 kubectl delete configmap nginx-config --ignore-not-found   # From older deployments
 
-# Envoy, if deployed
+# The other proxies, if deployed
 ./proxy-toggle.sh preview-stop
-kubectl delete deployment envoy-reverse-proxy
-kubectl delete configmap envoy-reverse-proxy-config
-kubectl delete secret envoy-reverse-proxy-tls
+for p in envoy traefik haproxy; do
+  kubectl delete deployment "$p-reverse-proxy" --ignore-not-found
+  kubectl delete configmap "$p-reverse-proxy-config" --ignore-not-found
+  kubectl delete secret "$p-reverse-proxy-tls" --ignore-not-found
+done
 ```
 
-## Switch between nginx and Envoy
+## Switch between proxies
 
-Envoy v1.40.2 is set up as a replacement for nginx, with the same hostnames, routes and TCP streams.
-Both need the same ports on `debian-k8s-worker-01`, so only one is live at a time. The other stays
-deployed with 0 replicas.
+Envoy v1.40.2, Traefik v3.8.3 and HAProxy 3.5.1 are set up as replacements for nginx, with the same
+hostnames, routes and TCP streams. All of them need the same ports on `debian-k8s-worker-01`, so only one
+is live at a time.
+The others stay deployed with 0 replicas.
 
 ```bash
-./proxy-toggle.sh status         # Which proxy is live
-./proxy-toggle.sh preview        # Run Envoy beside the live proxy, on ports +10000 (443 -> 10443)
-./proxy-toggle.sh compare        # Compare status codes from the live proxy and the preview
-./proxy-toggle.sh preview-stop   # Remove the preview
-./proxy-toggle.sh envoy          # Deploy the current Envoy config and make it live
-./proxy-toggle.sh nginx          # Deploy the current nginx config and make it live
+./proxy-toggle.sh status            # Which proxy is live
+./proxy-toggle.sh nginx             # Deploy the current nginx config and make it live
+./proxy-toggle.sh envoy             # Deploy the current Envoy config and make it live
+./proxy-toggle.sh traefik           # Deploy the current Traefik config and make it live
+./proxy-toggle.sh haproxy           # Deploy the current HAProxy config and make it live
+
+./proxy-toggle.sh preview haproxy   # Run HAProxy beside the live proxy, on ports +10000 (443 -> 10443)
+./proxy-toggle.sh preview traefik   # The same for Traefik
+./proxy-toggle.sh preview envoy     # The same for Envoy; only one preview runs at a time
+./proxy-toggle.sh compare           # Compare status codes from the live proxy and the preview
+./proxy-toggle.sh preview-stop      # Remove the preview
 ```
 
 Switching interrupts traffic for a few seconds and drops open connections. The new
-config is checked on the node first, and the previous proxy is restored automatically if the new one does
+config is checked on the node first, each key must match its certificate, and the previous proxy is restored automatically if the new one does
 not start. A successful switch also removes the preview; a failed one leaves it running.
 
-- **Config:** `envoy/envoy.yaml`. Keep the `# listen` comment on listening ports; the preview uses it.
-  Changes to services must be made in both `nginx/nginx.conf` and `envoy/envoy.yaml`.
-- **Apply config or certificate changes:** run `./proxy-toggle.sh nginx` or `./proxy-toggle.sh envoy`
-  again. Both always deploy what is in this repository, committed or not.
-- **Error page:** shown for errors the proxy generates itself. The HTML is in both `nginx/nginx.conf`
-  (`$error_page_html`) and `envoy/envoy.yaml` (`local_reply_config`, where a literal `%` is `%%`).
-  New nginx server blocks need `include /etc/nginx/error-page.conf;`.
-- **Upgrade Envoy:** change `ENVOY_IMAGE` in `proxy-toggle.sh`.
-- **Logs:** `kubectl logs -l app=envoy-reverse-proxy -f`
-- **Admin interface:** `kubectl port-forward deployment/envoy-reverse-proxy 9901`, then open
-  `http://localhost:9901`. It listens only on the node's loopback address.
+- **Changing services:** make the change in `nginx/nginx.conf`, `envoy/envoy.yaml`,
+  `traefik/dynamic.yaml` and `haproxy/haproxy.cfg`. Keep the `# listen` comments in the Envoy and Traefik files; the preview uses them.
+- **Apply config or certificate changes:** run `./proxy-toggle.sh` with the name of the live proxy again.
+  It always deploys what is in this repository, committed or not.
+- **Error page:** shown for errors the proxy generates itself. The HTML is in `nginx/nginx.conf`
+  (`$error_page_html`), `envoy/envoy.yaml` (`local_reply_config`), `traefik/dynamic.yaml`
+  (`error-page-html`) and `haproxy/error.html`. For Envoy and HAProxy, write a literal `%` as `%%`. New nginx server blocks need
+  `include /etc/nginx/error-page.conf;`.
+- **Upgrade a proxy:** change `ENVOY_IMAGE`, `TRAEFIK_IMAGE` or `HAPROXY_IMAGE` in `proxy-toggle.sh`. For
+  nginx, change `nginx/Dockerfile`.
+- **Logs:** `kubectl logs -l app=envoy-reverse-proxy -f`, with the name of the proxy in place of `envoy`
+- **Status pages:** run `kubectl port-forward deployment/envoy-reverse-proxy 9901` (or `traefik-`,
+  `haproxy-`), then open `http://localhost:9901`. For Traefik, open `http://localhost:9901/dashboard/`.
+  They listen only on the node's loopback address.
 
-Envoy differs from nginx in these ways:
+### Traefik files
 
-| Behavior | nginx | Envoy |
-|---|---|---|
-| Unknown hostname or bare IP | pfSense | 404 |
-| Backend unreachable | 502 | 503 |
-| Request body limit | 1 MB, except Immich (50 GB) | None |
-| Certificates of public backends | Not verified | Verified |
-| DNS unavailable at startup | Does not start | Starts; affected services return 503 |
+| File | Contents |
+|---|---|
+| `traefik/traefik.yaml` | Ports, logging and client timeouts |
+| `traefik/dynamic.yaml` | Routes, services, certificates and the error page HTML |
+| `traefik/errorpage/` | Small plugin that serves the error page, which Traefik cannot do itself |
+
+### HAProxy files
+
+| File | Contents |
+|---|---|
+| `haproxy/haproxy.cfg` | Ports, routes, services and timeouts |
+| `haproxy/certs.list` | Certificates, and which hostnames are HTTP/1.1 only |
+| `haproxy/error.html` | Error page |
+
+### Differences
+
+| Behavior | nginx | Envoy | Traefik | HAProxy |
+|---|---|---|---|---|
+| Unknown hostname or bare IP | pfSense | 404 | 404 | 404 |
+| Backend unreachable | 502 | 503 | 502 | 503 |
+| Request body limit | 1 MB, except Immich (50 GB) | None | None | None |
+| Time limit for a whole request upload | None | None | 60 s, except Forgejo, Immich and Proxmox | None |
+| Error page is sent to | Every client | Browsers | Browsers | Every client |
+| 502, 503 and 504 pages sent by a service | Passed through | Passed through | Replaced by the error page in browsers | Passed through |
+| `X-Forwarded-For` sent by the client | Kept, client address added | Kept, client address added | Replaced by the client address | Kept, client address added |
+| Paths containing `/../` or `/./` | Resolved | Resolved | Resolved | Refused with 400 |
+| Certificates of public backends | Not verified | Verified | Verified | Verified |
+| DNS unavailable at startup | Does not start | Starts; affected services return 503 | Starts; affected services return 502 | Starts; affected services return 503 |
 
 ## Services
 
@@ -147,7 +180,8 @@ Each name is served under both `bhenning.com` and `brianhenning.com`.
 
 External backends use a variable in `proxy_pass` so nginx re-resolves them at runtime. The `vercel`
 and `netlify` servers use the local resolver (`192.168.10.1`). `bookkeeper` must use `1.1.1.1`,
-because local DNS resolves `vercel.bhenning.com` back to this proxy.
+because local DNS resolves `vercel.bhenning.com` back to this proxy. Traefik cannot choose a DNS server
+per service, so it uses Cloudflare's own name for the site, `vercel.bhenning.com.cdn.cloudflare.net`.
 
 ### External sites
 
@@ -163,7 +197,7 @@ because local DNS resolves `vercel.bhenning.com` back to this proxy.
 ```
 
 Certificates are baked into the nginx image by `proxy-toggle.sh`, and stored in a Kubernetes
-secret for Envoy. After renewing them, redeploy whichever proxies you
+secret for the other proxies. After renewing them, redeploy whichever proxies you
 use.
 
 ## Related

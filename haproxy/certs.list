@@ -1,0 +1,6 @@
+# Certificates, selected by SNI. The first one is used when nothing matches.
+/etc/haproxy/certs/bhenning.fullchain.pem [key /etc/haproxy/certs/bhenning.privkey.pem alpn h2,http/1.1] *.bhenning.com
+/etc/haproxy/certs/brianhenning.fullchain.pem [key /etc/haproxy/certs/brianhenning.privkey.pem alpn h2,http/1.1] *.brianhenning.com
+# Proxmox and switch0 are HTTP/1.1 only (nginx: http2 off)
+/etc/haproxy/certs/bhenning.fullchain.pem [key /etc/haproxy/certs/bhenning.privkey.pem alpn http/1.1] proxmox.bhenning.com switch0.bhenning.com
+/etc/haproxy/certs/brianhenning.fullchain.pem [key /etc/haproxy/certs/brianhenning.privkey.pem alpn http/1.1] proxmox.brianhenning.com switch0.brianhenning.com

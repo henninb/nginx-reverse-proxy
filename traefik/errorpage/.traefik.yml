@@ -1,0 +1,6 @@
+displayName: Error page
+type: middleware
+import: local/errorpage
+summary: Serves the error page for the status code in the path
+testData:
+  html: "<h1>$status</h1><p>$message</p>"

@@ -1,0 +1,83 @@
+# Traefik startup settings: ports, logging and timeouts. Routes are in dynamic.yaml.
+# Deployed by ./proxy-toggle.sh.
+#
+# Lines ending in "# listen" are shifted by +10000 when running as a preview,
+# so keep that marker on every listening port.
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+  # Backends may need header names with underscores (nginx: underscores_in_headers on)
+  aliasHeadersStrategy: keep
+
+entryPoints:
+  https:
+    address: :443 # listen
+    http:
+      # Keep ";" in query strings instead of turning it into "&"
+      encodeQuerySemicolons: true
+    http2:
+      maxConcurrentStreams: 128
+    transport:
+      respondingTimeouts:
+        # Limit for receiving a whole request. Services that take large uploads
+        # turn it off in dynamic.yaml.
+        readTimeout: 60s
+        idleTimeout: 65s
+  # Reachable only from the node itself
+  traefik: # dashboard
+    address: 127.0.0.1:9901 # listen
+  error-pages:
+    address: 127.0.0.1:9902 # listen
+
+  # TCP streams
+  forgejo-ssh:
+    address: :2222 # listen
+  postgresql:
+    address: :5432 # listen
+  printer:
+    address: :9100 # listen
+  hdhomerun-stream:
+    address: :5004 # listen
+  tapo-camera-office:
+    address: :554 # listen
+  tapo-camera-east:
+    address: :555 # listen
+  tapo-camera-west:
+    address: :556 # listen
+  kasa-frontdoor:
+    address: :557 # listen
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml
+    watch: false # proxy-toggle.sh restarts Traefik when the config changes
+
+api:
+  dashboard: true
+  insecure: true # serves it on the loopback-only "traefik" entry point
+
+# Refuse to serve a route with invalid TLS settings instead of using defaults
+core:
+  strictTLSOptions: true
+  strictHTTPServersTransport: true
+
+experimental:
+  localPlugins:
+    errorpage:
+      moduleName: local/errorpage
+
+log:
+  level: WARN
+  format: json
+
+accessLog:
+  format: json
+  fields:
+    headers:
+      names:
+        User-Agent: keep
+        Referer: keep
+        X-Px-Block: keep
+        X-Px-Vid: keep
+        X-Px-Uuid: keep
